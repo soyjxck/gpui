@@ -54,6 +54,13 @@ impl WindowRegistry {
             handle: hwnd.into(),
             frame_signal: window.state.frame_signal.clone(),
             frame_requested: window.state.frame_requested.clone(),
+            #[cfg(feature = "windows-wgpu")]
+            device: match &*window.state.renderer.borrow() {
+                super::GraphicsRenderer::Native(native) => Some(native.watch.clone()),
+                super::GraphicsRenderer::D3D11(_) => None,
+                #[cfg(test)]
+                super::GraphicsRenderer::Unrendered => None,
+            },
             presentable: AtomicBool::new(false),
         });
         Ok(())
@@ -176,6 +183,8 @@ struct VsyncWindow {
     handle: SafeHwnd,
     frame_signal: Arc<PlatformFrameSignal>,
     frame_requested: Arc<AtomicBool>,
+    #[cfg(feature = "windows-wgpu")]
+    device: Option<crate::graphics::native::DeviceWatch>,
     presentable: AtomicBool,
 }
 
@@ -243,6 +252,8 @@ impl VsyncWindows {
             // until now. A window that just became presentable gets a frame
             // either way.
             let requested = window.frame_requested.swap(false, Ordering::AcqRel);
+            #[cfg(feature = "windows-wgpu")]
+            let requested = requested || window.device.as_ref().is_some_and(|device| device.lost());
             if !requested && was_presentable {
                 continue;
             }

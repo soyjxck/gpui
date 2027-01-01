@@ -209,12 +209,11 @@ impl WindowsWindowInner {
         // reads `IsIconic` at delivery, so one call covers both directions.
         self.report_visibility();
 
-        // Don't resize the renderer when the window is minimized, but record that it was minimized so
-        // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
+        // Repeated minimize notifications must not overwrite the saved callback.
         if wparam.0 == SIZE_MINIMIZED as usize {
-            self.state
-                .restore_from_minimized
-                .set(self.state.callbacks.request_frame.take());
+            if let Some(callback) = self.state.callbacks.request_frame.take() {
+                self.state.restore_from_minimized.set(Some(callback));
+            }
             return Some(0);
         }
 
@@ -1726,9 +1725,15 @@ impl WindowsWindowInner {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
+        // An idle window can be invalidated solely because its device was lost.
+        // Present once to rebuild it, then force a fresh scene for the new atlas.
+        #[cfg(feature = "windows-wgpu")]
+        let require_presentation = self.state.renderer.borrow().native_device_lost();
+        #[cfg(not(feature = "windows-wgpu"))]
+        let require_presentation = false;
         request_frame(RequestFrameOptions {
             bypass_inactive_throttling: false,
-            require_presentation: false,
+            require_presentation,
             force_render,
             signal_at,
             signal_source,

@@ -539,7 +539,15 @@ impl WgpuRenderer {
         surface_configured: bool,
         atlas: Rc<WgpuAtlas>,
     ) -> anyhow::Result<Self> {
-        Self::new_internal(
+        // A second HWND uses the existing device. Keep configuration and
+        // pipeline failures local to this window so Win32 can retry on D3D11.
+        let validation = context
+            .device
+            .push_error_scope(wgpu::ErrorFilter::Validation);
+        let oom = context
+            .device
+            .push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let renderer = Self::new_internal(
             None,
             context,
             surface,
@@ -547,7 +555,12 @@ impl WgpuRenderer {
             surface_configured,
             None,
             atlas,
-        )
+        );
+        let memory_error = gpui::block_on(oom.pop());
+        if let Some(error) = gpui::block_on(validation.pop()).or(memory_error) {
+            anyhow::bail!("creating Win32 renderer: {error}");
+        }
+        renderer
     }
 
     /// Match DirectWrite's system settings for the native glyphs in this atlas.

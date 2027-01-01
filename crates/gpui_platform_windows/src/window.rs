@@ -1529,13 +1529,15 @@ impl PlatformWindow for WindowsWindow {
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         let outcome = {
             let mut renderer = self.state.renderer.borrow_mut();
+            #[cfg(feature = "windows-wgpu")]
+            let recovering = renderer.native_device_lost();
             let outcome = renderer
                 .draw(scene, self.state.background_appearance.get())
                 .log_err()
                 .unwrap_or(gpui::DrawOutcome::Deferred);
             #[cfg(feature = "windows-wgpu")]
             if let GraphicsRenderer::Native(window) = &mut *renderer
-                && (window.renderer.needs_redraw() || outcome == gpui::DrawOutcome::Deferred)
+                && (window.renderer.needs_redraw() || recovering)
             {
                 self.state.force_render_pending.set(true);
             }
@@ -3554,6 +3556,39 @@ mod tests {
     }
 
     #[test]
+    fn repeated_minimize_preserves_the_frame_callback() -> anyhow::Result<()> {
+        use super::{SendMessageW, WPARAM};
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SIZE_MINIMIZED, SIZE_RESTORED, WM_PAINT, WM_SIZE,
+        };
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |_, hwnd, _| {
+                let window = platform.window_for_test(hwnd).unwrap();
+                let frames = Rc::new(Cell::new(0));
+                window.state.callbacks.request_frame.set(Some(Box::new({
+                    let frames = frames.clone();
+                    move |_| frames.update(|count| count + 1)
+                })));
+                // SAFETY: These scalar messages target this thread's live HWND.
+                unsafe {
+                    for size in [SIZE_MINIMIZED, SIZE_MINIMIZED, SIZE_RESTORED] {
+                        SendMessageW(hwnd, WM_SIZE, Some(WPARAM(size as usize)), None);
+                        SendMessageW(hwnd, WM_PAINT, None, None);
+                    }
+                }
+                anyhow::ensure!(frames.get() == 1, "expected one frame after restore");
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
     fn minimized_window_closed_before_restore_drops_frame_callback() -> anyhow::Result<()> {
         use super::{LPARAM, SendMessageW, WPARAM};
         use gpui::WindowBounds;
@@ -5348,6 +5383,66 @@ mod tests {
                         .driver_name
                         .starts_with("d3d11:")
                 );
+                Ok(())
+            },
+        )?
+    }
+
+    #[cfg(all(feature = "windows-wgpu", feature = "test-support"))]
+    #[test]
+    #[ignore = "requires a Windows desktop and GPUI_WINDOWS_RENDERER=vulkan or dx12"]
+    fn native_window_recovers_while_idle_in_mixed_session() -> anyhow::Result<()> {
+        use super::GraphicsRenderer;
+        use gpui::{AppContext, Empty, WindowBackgroundAppearance, WindowBounds, WindowOptions};
+        use std::rc::Rc;
+
+        let expected = std::env::var("GPUI_WINDOWS_RENDERER")?;
+        anyhow::ensure!(matches!(expected.as_str(), "dx12" | "vulkan"));
+        let platform = Rc::new(crate::WindowsPlatform::new(false)?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, first, _| {
+                let transparent = cx
+                    .open_window(
+                        WindowOptions {
+                            show: false,
+                            window_background: WindowBackgroundAppearance::Transparent,
+                            ..Default::default()
+                        },
+                        |_, cx| cx.new(|_| Empty),
+                    )
+                    .await?;
+                let specs = transparent.update(cx, |_, window, _| window.gpu_specs().unwrap())?;
+                anyhow::ensure!(specs.driver_name.starts_with("d3d11:"));
+
+                let worker = platform.install_vsync_for_test();
+                let (_handle, hwnd, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                let window = platform.window_for_test(hwnd).unwrap();
+                let atlas = window.state.renderer.borrow().sprite_atlas();
+                {
+                    let first = platform.window_for_test(first).unwrap();
+                    let renderer = first.state.renderer.borrow();
+                    let GraphicsRenderer::Native(native) = &*renderer else {
+                        anyhow::bail!("unexpected D3D11 fallback");
+                    };
+                    native.simulate_device_loss();
+                }
+                anyhow::ensure!(
+                    request_frames(&vsync, &worker),
+                    "idle window missed device loss"
+                );
+                serve_vsync_until_idle(&vsync, &worker, hwnd)?;
+                let renderer = window.state.renderer.borrow();
+                let GraphicsRenderer::Native(native) = &*renderer else {
+                    anyhow::bail!("second opaque window fell back to D3D11");
+                };
+                anyhow::ensure!(!native.renderer.device_lost());
+                anyhow::ensure!(Rc::ptr_eq(&atlas, &renderer.sprite_atlas()));
+                let specs = native.specs().unwrap();
+                anyhow::ensure!(!specs.is_software_emulated);
+                anyhow::ensure!(specs.driver_name.starts_with(&format!("{expected}:")));
                 Ok(())
             },
         )?

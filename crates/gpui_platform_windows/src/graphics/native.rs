@@ -1,10 +1,11 @@
 use anyhow::{Context, Result, ensure};
 use gpui::{DevicePixels, GpuSpecs, Scene, Size, size};
 use gpui_renderer_wgpu::{
-    GpuContext, WgpuAtlas, WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu,
+    DeviceErrorState, GpuContext, WgpuAtlas, WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu,
 };
+use parking_lot::RwLock;
 use raw_window_handle::{Win32WindowHandle, WindowsDisplayHandle};
-use std::{num::NonZeroIsize, rc::Rc};
+use std::{num::NonZeroIsize, rc::Rc, sync::Arc};
 use windows::Win32::{
     Foundation::{HWND, RECT},
     UI::WindowsAndMessaging::GetClientRect,
@@ -56,7 +57,7 @@ impl NativeSession {
         hwnd: HWND,
         size: Size<DevicePixels>,
         previous: Option<Rc<WgpuAtlas>>,
-    ) -> Result<WgpuRenderer> {
+    ) -> Result<(WgpuRenderer, Arc<DeviceErrorState>)> {
         #[cfg(test)]
         ensure!(!self.fail_surface, "injected surface failure");
         let config = WgpuSurfaceConfig {
@@ -127,12 +128,24 @@ impl NativeSession {
             params.is_bgr,
         );
         log::info!("Win32 {:?}: {}", info.backend, info.name);
-        Ok(renderer)
+        Ok((renderer, context.errors().clone()))
+    }
+}
+
+/// Each HWND keeps watching its own device until it has adopted the replacement.
+/// Another window may already have replaced the session's shared context.
+#[derive(Clone)]
+pub(crate) struct DeviceWatch(Arc<RwLock<Arc<DeviceErrorState>>>);
+
+impl DeviceWatch {
+    pub(crate) fn lost(&self) -> bool {
+        self.0.read().device_lost()
     }
 }
 
 pub(crate) struct NativeWindow {
     pub renderer: WgpuRenderer,
+    pub(crate) watch: DeviceWatch,
     session: NativeSession,
     hwnd: HWND,
     size: Size<DevicePixels>,
@@ -158,9 +171,10 @@ impl NativeWindow {
             DevicePixels(rect.right.max(1)),
             DevicePixels(rect.bottom.max(1)),
         );
-        let renderer = session.attach(hwnd, size, None)?;
+        let (renderer, errors) = session.attach(hwnd, size, None)?;
         Ok(Self {
             renderer,
+            watch: DeviceWatch(Arc::new(RwLock::new(errors))),
             session: session.clone(),
             hwnd,
             size,
@@ -180,7 +194,9 @@ impl NativeWindow {
         if self.renderer.device_lost() {
             self.renderer.destroy();
             let atlas = self.renderer.sprite_atlas().clone();
-            self.renderer = self.session.attach(self.hwnd, self.size, Some(atlas))?;
+            let (renderer, errors) = self.session.attach(self.hwnd, self.size, Some(atlas))?;
+            self.renderer = renderer;
+            *self.watch.0.write() = errors;
             return Ok(gpui::DrawOutcome::Deferred);
         }
         Ok(if self.renderer.draw(scene) {

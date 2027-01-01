@@ -87,6 +87,11 @@ pub(crate) enum GraphicsRenderer {
 }
 
 impl GraphicsRenderer {
+    #[cfg(feature = "windows-wgpu")]
+    pub(crate) fn native_device_lost(&self) -> bool {
+        matches!(self, Self::Native(window) if window.renderer.device_lost())
+    }
+
     #[cfg(feature = "d3d11")]
     pub(crate) fn recover(&mut self, session: &GraphicsSession) -> Option<Result<()>> {
         match self {
