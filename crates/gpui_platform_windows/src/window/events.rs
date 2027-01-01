@@ -982,17 +982,22 @@ impl WindowsWindowInner {
         if let Some(result) = hidden_titlebar_getobject_result(self.hide_title_bar, lparam) {
             return Some(result);
         }
-        let result = self.state.a11y.with_adapter(|a11y| {
+        // A nested message loop can ask for the provider while AccessKit is
+        // still building it. Leave this query to DefWindowProc in that case.
+        let result = {
+            let mut adapter = self.state.a11y.adapter.try_borrow_mut().ok()?;
+            let a11y = adapter.as_mut()?;
             a11y.adapter.handle_wm_getobject(
                 accesskit_windows::WPARAM(wparam.0),
                 accesskit_windows::LPARAM(lparam.0),
                 &mut a11y.activation_handler,
             )
-        })?;
+        };
+        self.state.a11y.flush_pending_focus();
         // Release the adapter before calling `.into()`, because
         // it calls `UiaReturnRawElementProvider` which may send a nested
         // `WM_GETOBJECT` back into this window procedure.
-        let lresult: accesskit_windows::LRESULT = result.into();
+        let lresult: accesskit_windows::LRESULT = result?.into();
         Some(lresult.0)
     }
 

@@ -2325,7 +2325,8 @@ mod tests {
                     CUIAutomation, IUIAutomation, TreeScope_Subtree, UIA_HasKeyboardFocusPropertyId,
                 },
                 WindowsAndMessaging::{
-                    PostQuitMessage, SendMessageW, WA_ACTIVE, WA_INACTIVE, WM_ACTIVATE,
+                    OBJID_CLIENT, PostQuitMessage, SendMessageW, WA_ACTIVE, WA_INACTIVE,
+                    WM_ACTIVATE, WM_GETOBJECT,
                 },
             },
         };
@@ -2396,6 +2397,16 @@ mod tests {
                             // without recursively polling the foreground executor.
                             let _in_use = inner.hold_accessibility_adapter();
                             activate(WA_INACTIVE);
+                            // SAFETY: Simulate an accessibility query during a nested
+                            // message loop on the UI thread while the HWND is live.
+                            unsafe {
+                                SendMessageW(
+                                    HWND(hwnd as _),
+                                    WM_GETOBJECT,
+                                    None,
+                                    Some(LPARAM(OBJID_CLIENT.0 as isize)),
+                                );
+                            }
                             cx.spawn(async |_| {}).await;
                             activate(WA_ACTIVE);
                             cx.spawn(async |_| {}).await;
