@@ -5396,6 +5396,23 @@ mod tests {
         use gpui::{AppContext, Empty, WindowBackgroundAppearance, WindowBounds, WindowOptions};
         use std::rc::Rc;
 
+        struct Text;
+
+        impl gpui::Render for Text {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl gpui::IntoElement {
+                use gpui::prelude::*;
+                gpui::div()
+                    .size_full()
+                    .bg(gpui::black())
+                    .text_color(gpui::white())
+                    .child("Restore the glyph atlas")
+            }
+        }
+
         let expected = std::env::var("GPUI_WINDOWS_RENDERER")?;
         anyhow::ensure!(matches!(expected.as_str(), "dx12" | "vulkan"));
         let platform = Rc::new(crate::WindowsPlatform::new(false)?);
@@ -5418,7 +5435,10 @@ mod tests {
                 anyhow::ensure!(specs.driver_name.starts_with("d3d11:"));
 
                 let worker = platform.install_vsync_for_test();
-                let (_handle, hwnd, vsync) = open_idle_vsync_window(cx, &platform, &worker).await?;
+                let (handle, hwnd, vsync) =
+                    open_idle_vsync_window_with(cx, &platform, &worker, || Text).await?;
+                let before = handle.update(cx, |_, window, _| window.render_to_image())??;
+                anyhow::ensure!(before.pixels().iter().any(|pixel| pixel[1] > 128));
                 let window = platform.window_for_test(hwnd).unwrap();
                 let atlas = window.state.renderer.borrow().sprite_atlas();
                 {
@@ -5434,6 +5454,12 @@ mod tests {
                     "idle window missed device loss"
                 );
                 serve_vsync_until_idle(&vsync, &worker, hwnd)?;
+                let after = handle.update(cx, |_, window, _| window.render_to_image())??;
+                anyhow::ensure!(before.size() == after.size());
+                anyhow::ensure!(
+                    before.as_bytes() == after.as_bytes(),
+                    "glyphs changed after recovery"
+                );
                 let renderer = window.state.renderer.borrow();
                 let GraphicsRenderer::Native(native) = &*renderer else {
                     anyhow::bail!("second opaque window fell back to D3D11");
