@@ -7,9 +7,9 @@ use std::{
 use crate::{
     AbsoluteLength, App, Background, BackgroundTag, BorderStyle, Bounds, ContentMask, Corners,
     CornersRefinement, CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font,
-    FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, Pixels, Point,
-    PointRefinement, Refraction, Rgba, SharedString, Size, SizeRefinement, Styled, TextRun, Window,
-    black, phi, point, px, quad, rems, size,
+    FontFallbacks, FontFeatures, FontStyle, FontWeight, GlassShape, GridLocation, Hsla, Length,
+    LiquidGlass, Pixels, Point, PointRefinement, Refraction, Rgba, SharedString, Size,
+    SizeRefinement, Styled, TextRun, Window, black, phi, point, px, quad, rems, size,
 };
 use gpui_util::collections::FxHashSet;
 use refineable::Refineable;
@@ -277,6 +277,9 @@ pub struct Style {
 
     /// How to refract the scene behind the element before painting its fill.
     pub backdrop_refraction: Option<Refraction>,
+
+    /// Liquid material for this element. Takes precedence over plain refraction.
+    pub liquid_glass: Option<LiquidGlass>,
 
     /// The fill color of this element
     pub background: Option<Fill>,
@@ -713,7 +716,15 @@ impl Style {
 
         window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
 
-        if let Some(refraction) = self.backdrop_refraction {
+        if let Some(material) = self.liquid_glass {
+            window.paint_liquid_glass(
+                &[GlassShape {
+                    bounds,
+                    corner_radii,
+                }],
+                material,
+            );
+        } else if let Some(refraction) = self.backdrop_refraction {
             window.paint_backdrop(bounds, corner_radii, refraction);
         }
 
@@ -809,6 +820,7 @@ impl Default for Style {
             flex_shrink: 1.0,
             flex_basis: Length::Auto,
             backdrop_refraction: None,
+            liquid_glass: None,
             background: None,
             border_color: None,
             border_style: BorderStyle::default(),

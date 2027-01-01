@@ -11,7 +11,8 @@ cbuffer GlobalParams: register(b0) {
 
 cbuffer BatchParams: register(b1) {
     uint batch_start_index;
-    uint3 batch_pad;
+    float batch_blur_scale;
+    uint2 batch_pad;
 };
 
 Texture2D<float4> t_sprite: register(t0);
@@ -873,6 +874,8 @@ float4 opaque_quad_fragment(OpaqueQuadFragmentInput input): SV_Target {
 **
 **              Refracting backdrops
 **
+** Liquid field blending and bevel adapted from rust-glass 0.5.1,
+** src/gpu/glass.wgsl. See LICENSE-rust-glass at the repository root.
 */
 
 struct Refraction {
@@ -882,6 +885,11 @@ struct Refraction {
     float dispersion;
 };
 
+struct GlassShape {
+    Bounds bounds;
+    Corners corner_radii;
+};
+
 struct Backdrop {
     uint order;
     float opacity;
@@ -889,22 +897,31 @@ struct Backdrop {
     Bounds content_mask;
     Corners corner_radii;
     Refraction refraction;
+    uint shape_count;
+    float blend_radius;
+    float highlight;
+    float light_angle;
+    GlassShape shapes[4];
 };
 
 StructuredBuffer<Backdrop> backdrops: register(t1);
+Texture2D<float4> t_blurred: register(t4);
 
 struct BackdropFragmentInput {
     nointerpolation uint backdrop_id: TEXCOORD0;
+    nointerpolation float blur_scale: TEXCOORD1;
     float4 position: SV_Position;
 };
 
-BackdropFragmentInput backdrop_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+BackdropFragmentInput backdrop_vertex(uint vertex_id: SV_VertexID) {
     BackdropFragmentInput output;
-    output.backdrop_id = batch_start_index + instance_id;
+    output.backdrop_id = batch_start_index;
+    output.blur_scale = batch_blur_scale;
     Backdrop backdrop = backdrops[output.backdrop_id];
     float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
     ClippedVertex vertex = clip_to_mask(unit_vertex, backdrop.bounds, backdrop.content_mask);
     output.position = to_device_position_impl(vertex.position);
+    output.position.z = 1.0;
     return output;
 }
 
@@ -912,50 +929,119 @@ float4 sample_backdrop(float2 position) {
     return t_sprite.SampleLevel(s_sprite, position / global_viewport_size, 0.0);
 }
 
+float4 filter_backdrop(float2 center, float4 color, float radius) {
+    float2 dx = float2(radius, 0.0);
+    float2 dy = dx.yx;
+    float4 axial = sample_backdrop(center + dx) + sample_backdrop(center - dx)
+                 + sample_backdrop(center + dy) + sample_backdrop(center - dy);
+    float4 diagonal = sample_backdrop(center + dx + dy) + sample_backdrop(center + dx - dy)
+                    + sample_backdrop(center - dx + dy) + sample_backdrop(center - dx - dy);
+    return 0.25 * color + 0.125 * axial + 0.0625 * diagonal;
+}
+
+struct BackdropBlurInput {
+    nointerpolation float2 pixel_size: TEXCOORD0;
+    nointerpolation float radius: TEXCOORD1;
+    float4 position: SV_Position;
+};
+
+BackdropBlurInput backdrop_blur_vertex(uint vertex_id: SV_VertexID) {
+    BackdropBlurInput output;
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    output.position = float4(unit_vertex * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    // The viewport restricts drawing to the sampled region. The reduced
+    // texture spans the entire window, including any final partial texel.
+    output.pixel_size = global_viewport_size / ceil(global_viewport_size / batch_blur_scale);
+    output.radius = backdrops[batch_start_index].refraction.blur_radius;
+    return output;
+}
+
+float4 backdrop_blur_fragment(BackdropBlurInput input): SV_Target {
+    float2 center = input.position.xy * input.pixel_size;
+    return filter_backdrop(center, sample_backdrop(center), input.radius);
+}
+
+// Signed distance and outward gradient of the unclipped rounded rectangle.
+float3 glass_field(float2 position, Bounds bounds, Corners radii) {
+    float2 half_size = 0.5 * bounds.size;
+    float2 local = position - bounds.origin - half_size;
+    float radius = pick_corner_radius(local, radii);
+    float2 q = abs(local) - half_size + radius;
+    float2 outside = max(q, 0.0);
+    float2 axis = q.x > q.y ? float2(1.0, 0.0) : float2(0.0, 1.0);
+    float2 normal = sign(local) * (any(outside > 0.0) ? normalize(outside) : axis);
+    return float3(quad_sdf_impl(q, radius), normal);
+}
+
+float3 merged_glass_field(float2 position, Backdrop panel) {
+    [branch]
+    if (panel.shape_count == 0u) {
+        return glass_field(position, panel.bounds, panel.corner_radii);
+    }
+    float3 field = glass_field(position, panel.shapes[0].bounds, panel.shapes[0].corner_radii);
+    // Only opposing edges should form a bridge. Parallel outer edges stay put.
+    [unroll]
+    for (uint i = 1u; i < 4u; ++i) {
+        if (i < panel.shape_count) {
+            float3 other = glass_field(position, panel.shapes[i].bounds, panel.shapes[i].corner_radii);
+            float k = max(0.001, panel.blend_radius * saturate(0.5 - 0.5 * dot(field.yz, other.yz)));
+            float t = saturate(0.5 + 0.5 * (other.x - field.x) / k);
+            field = lerp(other, field, t);
+            field.x -= k * t * (1.0 - t);
+        }
+    }
+    field.yz /= max(length(field.yz), 0.0001);
+    return field;
+}
+
 float4 backdrop_fragment(BackdropFragmentInput input): SV_Target {
     Backdrop backdrop = backdrops[input.backdrop_id];
     Refraction lens = backdrop.refraction;
     float2 position = input.position.xy;
-    // Compute the signed distance and its outward gradient on the original panel,
-    // so the content mask never creates a new refracting edge.
-    float2 half_size = 0.5 * backdrop.bounds.size;
-    float2 local = position - backdrop.bounds.origin - half_size;
-    float radius = pick_corner_radius(local, backdrop.corner_radii);
-    float2 q = abs(local) - half_size + radius;
-    float sd = quad_sdf_impl(q, radius);
-    float coverage = saturate(0.5 - sd) * backdrop.opacity;
+    float3 field = merged_glass_field(position, backdrop);
+    float coverage = saturate(0.5 - field.x) * backdrop.opacity;
     if (coverage <= 0.0) {
         discard;
     }
 
-    float2 outside = max(q, 0.0);
-    float2 axis = q.x > q.y ? float2(1.0, 0.0) : float2(0.0, 1.0);
-    float2 normal = sign(local) * (any(outside > 0.0) ? normalize(outside) : axis);
-    float rim = 1.0 - smoothstep(0.0, max(lens.rim_width, 0.001), -sd);
-    float2 offset = -normal * (lens.displacement * rim);
+    bool liquid = backdrop.shape_count > 0u;
+    float depth = max(0.0, -field.x);
+    float width = max(lens.rim_width, 0.001);
+    float interior = smoothstep(0.0, width, depth);
+    float bend = 1.0 - interior;
+    if (liquid) {
+        float u = saturate(1.0 - depth / width);
+        bend = 1.0 - sqrt(max(0.0, 1.0 - u * u));
+    }
+    float2 offset = -field.yz * (lens.displacement * bend);
     float2 center = position + offset;
     float4 color = sample_backdrop(center);
-    if (lens.dispersion > 0.0 && rim > 0.0) {
+    if (lens.dispersion > 0.0 && bend > 0.0) {
         float2 spread = offset * lens.dispersion;
         color.r = sample_backdrop(center + spread).r;
         color.b = sample_backdrop(center - spread).b;
     }
 
-    // Separable [1, 2, 1] weights in a single pass, sharing the outer taps
-    // across channels. Skip the extra samples for a clear lens.
-    if (lens.blur_radius > 0.0) {
-        float2 dx = float2(lens.blur_radius, 0.0);
-        float2 dy = dx.yx;
-        float4 axial = sample_backdrop(center + dx) + sample_backdrop(center - dx)
-                     + sample_backdrop(center + dy) + sample_backdrop(center - dy);
-        float4 diagonal = sample_backdrop(center + dx + dy) + sample_backdrop(center + dx - dy)
-                        + sample_backdrop(center - dx + dy) + sample_backdrop(center - dx - dy);
-        color = 0.25 * color + 0.125 * axial + 0.0625 * diagonal;
+    [branch]
+    if (input.blur_scale > 1.0) {
+        // Keep the refracted rim sharp while the interior uses the reduced pass.
+        float4 soft = t_blurred.SampleLevel(s_sprite, center / global_viewport_size, 0.0);
+        color = lerp(color, soft, interior);
+    } else if (lens.blur_radius > 0.0) {
+        float radius = lens.blur_radius * (liquid ? lerp(0.45, 1.0, interior) : 1.0);
+        color = filter_backdrop(center, color, radius);
+    }
+
+    color.rgb = min(color.rgb, color.a);
+    if (liquid && backdrop.highlight > 0.0) {
+        float light = dot(field.yz, float2(cos(backdrop.light_angle), sin(backdrop.light_angle)));
+        float facing = 0.09 + 0.91 * pow(abs(light), 3.0) * (light > 0.0 ? 1.0 : 0.55);
+        float falloff = 0.8 * exp(-depth * depth / 1.5) + 0.2 * exp(-depth / 3.0);
+        color.rgb = lerp(color.rgb, color.aaa, saturate(backdrop.highlight * facing * falloff));
     }
 
     // The snapshot already contains the destination's premultiplied alpha.
     // Replace the covered fraction without blending the destination twice.
-    color.rgb = min(color.rgb, color.a);
     float4 original = t_sprite.Load(int3(position, 0));
     return lerp(original, color, coverage);
 }

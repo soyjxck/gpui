@@ -1,8 +1,8 @@
 use crate::{
     AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle, DefiniteLength,
     Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle, FontWeight,
-    GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, Refraction,
-    SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow,
+    GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, LiquidGlass,
+    Refraction, SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow,
     TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
 };
 pub use gpui_macros::{
@@ -494,7 +494,24 @@ pub trait Styled: Sized {
     /// let glass = div().backdrop_refraction(Refraction::default());
     /// ```
     fn backdrop_refraction(mut self, refraction: Refraction) -> Self {
-        self.style().backdrop_refraction = Some(refraction);
+        let style = self.style();
+        style.liquid_glass = None;
+        style.backdrop_refraction = Some(refraction);
+        self
+    }
+
+    /// Refract the scene through a curved bevel with directional highlights.
+    /// Paint a translucent background over the glass to tint it. To merge
+    /// several shapes, use [`Window::paint_liquid_glass`](crate::Window::paint_liquid_glass).
+    ///
+    /// ```
+    /// # use gpui::{div, LiquidGlass, Styled};
+    /// let panel = div().liquid_glass(LiquidGlass::default());
+    /// ```
+    fn liquid_glass(mut self, material: LiquidGlass) -> Self {
+        let style = self.style();
+        style.backdrop_refraction = None;
+        style.liquid_glass = Some(material);
         self
     }
 

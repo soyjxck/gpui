@@ -24,12 +24,12 @@ use objc2_metal::MTLCopyAllDevices;
 use objc2_metal::MTLRegion;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer,
-    MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice,
-    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLGPUFamily,
-    MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-    MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
-    MTLTextureUsage, MTLViewport,
+    MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLComputeCommandEncoder,
+    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDepthStencilDescriptor,
+    MTLDepthStencilState, MTLDevice, MTLDrawable, MTLGPUFamily, MTLLibrary, MTLLoadAction,
+    MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLStorageMode,
+    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
@@ -133,6 +133,7 @@ pub struct MetalRenderer {
     shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     backdrops_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    blur_pipeline: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     opaque_quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
@@ -141,6 +142,8 @@ pub struct MetalRenderer {
     native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+    // Half- and quarter-size blur targets, allocated only when needed.
+    blur_textures: [Option<Retained<ProtocolObject<dyn MTLTexture>>>; 2],
     backdrop_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
@@ -320,6 +323,12 @@ impl MetalRenderer {
             MTLPixelFormat::BGRA8Unorm,
             false,
         )?;
+        let blur_function = library
+            .newFunctionWithName(&NSString::from_str("backdrop_blur"))
+            .context("locating backdrop blur kernel")?;
+        let blur_pipeline = device
+            .newComputePipelineStateWithFunction_error(&blur_function)
+            .context("creating backdrop blur pipeline")?;
         let opaque_quads_pipeline_state = build_pipeline_state(
             &device,
             &library,
@@ -412,6 +421,7 @@ impl MetalRenderer {
             shadows_pipeline_state,
             quads_pipeline_state,
             backdrops_pipeline_state,
+            blur_pipeline,
             opaque_quads_pipeline_state,
             underlines_pipeline_state,
             monochrome_sprites_pipeline_state,
@@ -420,6 +430,7 @@ impl MetalRenderer {
             native_views_pipeline_state,
             depth_write_state,
             depth_test_state,
+            blur_textures: [None, None],
             backdrop_texture: None,
             depth_texture: None,
             instance_buffer_pool,
@@ -789,8 +800,10 @@ impl MetalRenderer {
                         };
                         command_encoder.endEncoding();
                         let snapshot = self.copy_backdrop(&command_buffer, texture, region)?;
+                        let blur =
+                            self.blur_backdrop(&command_buffer, &snapshot, region, backdrop)?;
                         command_encoder = begin_pass(None)?;
-                        self.draw_backdrop(backdrop, &snapshot, &command_encoder);
+                        self.draw_backdrop(backdrop, &snapshot, &blur, &command_encoder);
                         command_encoder.setDepthStencilState(Some(&self.depth_test_state));
                     }
                 }
@@ -909,14 +922,96 @@ impl MetalRenderer {
         Ok(snapshot)
     }
 
+    // Filter at reduced resolution, but keep displacement, dispersion and
+    // the outline at full resolution. The compute grid only spans the copy.
+    fn blur_backdrop(
+        &mut self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        snapshot: &Retained<ProtocolObject<dyn MTLTexture>>,
+        region: Bounds<DevicePixels>,
+        backdrop: &Backdrop,
+    ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+        let scale = backdrop.blur_scale();
+        let slot = match scale {
+            2 => 0,
+            4 => 1,
+            _ => return Ok(snapshot.clone()),
+        };
+        let width = snapshot.width().div_ceil(scale as usize);
+        let height = snapshot.height().div_ceil(scale as usize);
+        let target = if let Some(texture) = &self.blur_textures[slot]
+            && texture.width() == width
+            && texture.height() == height
+        {
+            texture.clone()
+        } else {
+            let descriptor = MTLTextureDescriptor::new();
+            // SAFETY: Both dimensions are positive and bounded by the source texture.
+            unsafe {
+                descriptor.setWidth(width);
+                descriptor.setHeight(height);
+            }
+            descriptor.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+            descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
+            descriptor.setStorageMode(MTLStorageMode::Private);
+            let texture = self
+                .device
+                .newTextureWithDescriptor(&descriptor)
+                .context("allocating blur texture")?;
+            self.blur_textures[slot] = Some(texture.clone());
+            texture
+        };
+        let params = BlurParams {
+            left: region.left().0 as u32,
+            top: region.top().0 as u32,
+            right: region.right().0 as u32,
+            bottom: region.bottom().0 as u32,
+            scale,
+            radius: backdrop.refraction.blur_radius,
+        };
+        let encoder = command_buffer
+            .computeCommandEncoder()
+            .context("creating blur encoder")?;
+        encoder.setComputePipelineState(&self.blur_pipeline);
+        // SAFETY: The kernel reads a copied repr(C) BlurParams and the snapshot.
+        // Its writes are bounded by the reduced target. Textures are distinct.
+        unsafe {
+            encoder.setBytes_length_atIndex(
+                ptr::NonNull::from(&params).cast(),
+                mem::size_of_val(&params),
+                0,
+            );
+            encoder.setTexture_atIndex(Some(snapshot), 0);
+            encoder.setTexture_atIndex(Some(&target), 1);
+        }
+        let cols = params.right.div_ceil(scale) - params.left / scale;
+        let rows = params.bottom.div_ceil(scale) - params.top / scale;
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: cols.div_ceil(8) as usize,
+                height: rows.div_ceil(8) as usize,
+                depth: 1,
+            },
+            MTLSize {
+                width: 8,
+                height: 8,
+                depth: 1,
+            },
+        );
+        encoder.endEncoding();
+        Ok(target)
+    }
+
     fn draw_backdrop(
         &self,
         backdrop: &Backdrop,
         snapshot: &ProtocolObject<dyn MTLTexture>,
+        blur: &ProtocolObject<dyn MTLTexture>,
         encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
         encoder.setRenderPipelineState(&self.backdrops_pipeline_state);
         let slot = BackdropInputIndex::Backdrop as usize;
+        let scale = backdrop.blur_scale();
         let bytes = ptr::NonNull::from(backdrop).cast();
         let length = mem::size_of_val(backdrop);
         // SAFETY: Metal copies the repr(C) Backdrop defined in scene.h and
@@ -925,6 +1020,12 @@ impl MetalRenderer {
             encoder.setVertexBytes_length_atIndex(bytes, length, slot);
             encoder.setFragmentBytes_length_atIndex(bytes, length, slot);
             encoder.setFragmentTexture_atIndex(Some(snapshot), 0);
+            encoder.setFragmentTexture_atIndex(Some(blur), 1);
+            encoder.setFragmentBytes_length_atIndex(
+                ptr::NonNull::from(&scale).cast(),
+                mem::size_of_val(&scale),
+                BackdropInputIndex::BlurScale as usize,
+            );
             encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
         }
     }
@@ -1725,6 +1826,17 @@ struct QuadParams {
 #[repr(C)]
 enum BackdropInputIndex {
     Backdrop = 2,
+    BlurScale = 3,
+}
+
+#[repr(C)]
+struct BlurParams {
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+    scale: u32,
+    radius: f32,
 }
 
 #[repr(C)]
@@ -1881,6 +1993,124 @@ mod tests {
     };
 
     #[test]
+    fn liquid_bevel_and_light_follow_the_merged_outline() -> Result<()> {
+        use gpui::{GlassShape, Refraction, point};
+        let rect = |x, y, w, h| {
+            Bounds::new(
+                point(ScaledPixels(x), ScaledPixels(y)),
+                size(ScaledPixels(w), ScaledPixels(h)),
+            )
+        };
+        let mask = ContentMask {
+            bounds: rect(0., 0., 88., 48.),
+        };
+        let shape = |x| GlassShape {
+            bounds: rect(x, 8., 32., 32.),
+            corner_radii: gpui::Corners::all(ScaledPixels(8.)),
+        };
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let mut render = |blend_radius, light_angle| {
+            let mut scene = Scene::default();
+            scene.insert_primitive(gpui::Quad {
+                bounds: rect(13., 0., 4., 48.),
+                content_mask: mask,
+                background: gpui::red().into(),
+                ..Default::default()
+            });
+            scene.insert_primitive(Backdrop {
+                shape_count: 2,
+                shapes: [
+                    shape(8.),
+                    shape(46.),
+                    Default::default(),
+                    Default::default(),
+                ],
+                blend_radius,
+                light_angle,
+                highlight: 1.,
+                refraction: Refraction {
+                    displacement: 10.,
+                    blur_radius: 0.,
+                    rim_width: 12.,
+                    dispersion: 0.,
+                },
+                content_mask: mask,
+                ..Default::default()
+            });
+            scene.finish();
+            renderer.render_scene_to_image(&scene, size(DevicePixels(88), DevicePixels(48)))
+        };
+        let separate = render(0., 0.)?;
+        let joined = render(24., 0.)?;
+        let reversed = render(24., std::f32::consts::PI)?;
+        assert_eq!(separate.get_pixel(41, 24).0, [0, 0, 0, 255]);
+        assert!(joined.get_pixel(41, 24)[1] > 6, "bridge in the gap");
+        assert!(
+            joined.get_pixel(9, 24)[0] > 240,
+            "curved bevel samples the stripe"
+        );
+        assert!(joined.get_pixel(77, 24)[1] > reversed.get_pixel(77, 24)[1] + 40);
+        assert_eq!(joined.get_pixel(8, 8).0, [0, 0, 0, 255], "rounded corner");
+        assert!(renderer.blur_textures.iter().all(Option::is_none));
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_blur_refreshes_at_odd_sizes_and_preserves_foreground_detail() -> Result<()> {
+        use gpui::{GlassShape, Hsla, Refraction, point};
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        for (width, height, scale) in [(401, 251, 2), (553, 515, 4), (403, 253, 2)] {
+            let viewport = size(DevicePixels(width), DevicePixels(height));
+            let screen = Bounds::new(Point::default(), viewport.map(ScaledPixels::from));
+            let mask = ContentMask { bounds: screen };
+            for color in [gpui::white(), gpui::black()] {
+                let mut scene = Scene::default();
+                let stripe = |x, w, color: Hsla| gpui::Quad {
+                    bounds: Bounds::new(
+                        point(ScaledPixels(x), ScaledPixels(0.)),
+                        size(ScaledPixels(w), screen.size.height),
+                    ),
+                    background: color.into(),
+                    content_mask: mask,
+                    ..Default::default()
+                };
+                scene.insert_primitive(stripe(120., 8., color));
+                let mut panel = Backdrop {
+                    shape_count: 1,
+                    content_mask: mask,
+                    refraction: Refraction {
+                        blur_radius: 8.,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                panel.shapes[0] = GlassShape {
+                    bounds: screen,
+                    ..Default::default()
+                };
+                scene.insert_primitive(panel);
+                scene.insert_primitive(stripe(180., 1., gpui::white()));
+                scene.finish();
+                let image = renderer.render_scene_to_image(&scene, viewport)?;
+                assert_eq!(scene.backdrops[0].blur_scale(), scale);
+                let texture = renderer.blur_textures[if scale == 2 { 0 } else { 1 }]
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(texture.width(), (width as u32).div_ceil(scale) as usize);
+                let value = image.get_pixel(123, 96)[0];
+                if color == gpui::white() {
+                    assert!((115..=140).contains(&value), "center filtered to {value}");
+                } else {
+                    assert_eq!(value, 0);
+                }
+                assert_eq!(image.get_pixel(180, 96).0, [255; 4]);
+                assert_eq!(image.get_pixel(179, 96).0, [0, 0, 0, 255]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn refracts_the_current_frame_before_foreground_quads() -> Result<()> {
         use gpui::{Corners, Quad, Refraction, point};
 
@@ -1908,6 +2138,7 @@ mod tests {
                 rim_width: 12.,
                 dispersion: 0.,
             },
+            ..Default::default()
         };
         let quad = |bounds, color: gpui::Hsla| Quad {
             bounds,

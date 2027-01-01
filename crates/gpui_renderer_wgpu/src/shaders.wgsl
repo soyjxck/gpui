@@ -516,6 +516,16 @@ fn background_color(prepared: PreparedBackground, background: Background, bounds
 
 // --- live backdrops --- //
 
+// Smooth union and bevel adapted from rust-glass 0.5.1, src/gpu/glass.wgsl.
+// Copyright (c) 2026 Mohammad Amara. See LICENSE-rust-glass at the repository root.
+@group(3) @binding(0) var t_blurred: texture_2d<f32>;
+@group(3) @binding(1) var s_blurred: sampler;
+
+struct GlassShape {
+    bounds: Bounds,
+    corner_radii: Corners,
+}
+
 // Keep this record in sync with gpui::Backdrop and the WebGL decoder.
 struct Backdrop {
     order: u32,
@@ -527,6 +537,11 @@ struct Backdrop {
     blur_radius: f32,
     rim_width: f32,
     dispersion: f32,
+    shape_count: u32,
+    blend_radius: f32,
+    highlight: f32,
+    light_angle: f32,
+    shapes: array<GlassShape, 4>,
 }
 
 // Copy the background to the presentation surface once, just before painting
@@ -561,50 +576,121 @@ fn backdrop_sample(pixel: vec2<f32>) -> vec4<f32> {
     return textureSampleLevel(t_sprite, s_sprite, pixel / globals.viewport_size, 0.0);
 }
 
-@fragment
-fn fs_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
-    let glass = load_backdrop(input.instance_id);
-    let pixel = input.position.xy;
-    let half_size = 0.5 * glass.bounds.size;
-    let delta = pixel - glass.bounds.origin - half_size;
-    let radius = pick_corner_radius(delta, glass.corner_radii);
-    let q = abs(delta) - half_size + radius;
-    let distance = quad_sdf_impl(q, radius);
-    let coverage = saturate(0.5 - distance) * glass.opacity;
-    if (coverage <= 0.0) {
-        discard;
-    }
+fn filter_backdrop(center: vec2<f32>, color: vec4<f32>, radius: f32) -> vec4<f32> {
+    let x = vec2<f32>(radius, 0.0);
+    let y = x.yx;
+    let axial = backdrop_sample(center + x) + backdrop_sample(center - x)
+        + backdrop_sample(center + y) + backdrop_sample(center - y);
+    let diagonal = backdrop_sample(center + x + y) + backdrop_sample(center - x - y)
+        + backdrop_sample(center + x - y) + backdrop_sample(center - x + y);
+    return 0.25 * color + 0.125 * axial + 0.0625 * diagonal;
+}
 
-    // Gradient of the rounded rectangle, with the nearest straight edge as
-    // the normal on the inside. The original geometry survives clipping.
+struct BlurVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) pixel: vec2<f32>,
+    @location(1) @interpolate(flat) radius: f32,
+}
+
+// This pass runs only on the reduced texture. Interpolating in source pixels
+// keeps the result aligned with the original when the viewport size is odd.
+@vertex
+fn vs_backdrop_blur(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> BlurVarying {
+    let unit = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let pixel = unit * globals.viewport_size;
+    return BlurVarying(to_device_position_impl(pixel), pixel, load_backdrop(instance_id).blur_radius);
+}
+
+@fragment
+fn fs_backdrop_blur(input: BlurVarying) -> @location(0) vec4<f32> {
+    return filter_backdrop(input.pixel, backdrop_sample(input.pixel), input.radius);
+}
+
+struct GlassField {
+    distance: f32,
+    normal: vec2<f32>,
+}
+
+fn glass_field(pixel: vec2<f32>, shape: GlassShape) -> GlassField {
+    let half_size = 0.5 * shape.bounds.size;
+    let delta = pixel - shape.bounds.origin - half_size;
+    let radius = pick_corner_radius(delta, shape.corner_radii);
+    let q = abs(delta) - half_size + radius;
     var normal = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), q.x > q.y);
     if (max(q.x, q.y) > 0.0) {
         normal = normalize(max(q, vec2<f32>(0.0)));
     }
-    let rim = 1.0 - smoothstep(0.0, max(glass.rim_width, 0.001), -distance);
-    let offset = -normal * sign(delta) * (glass.displacement * rim);
+    return GlassField(quad_sdf_impl(q, radius), normal * sign(delta));
+}
+
+fn merged_glass_field(pixel: vec2<f32>, glass: Backdrop) -> GlassField {
+    if (glass.shape_count == 0u) {
+        return glass_field(pixel, GlassShape(glass.bounds, glass.corner_radii));
+    }
+
+    var field = glass_field(pixel, glass.shapes[0]);
+    for (var i = 1u; i < min(glass.shape_count, 4u); i++) {
+        let next = glass_field(pixel, glass.shapes[i]);
+        // Blend opposing edges while leaving parallel outer edges in place.
+        let k = max(0.001, glass.blend_radius * saturate(0.5 - 0.5 * dot(field.normal, next.normal)));
+        let t = saturate(0.5 + 0.5 * (next.distance - field.distance) / k);
+        field.normal = mix(next.normal, field.normal, t);
+        field.distance = mix(next.distance, field.distance, t) - k * t * (1.0 - t);
+    }
+    field.normal /= max(length(field.normal), 0.0001);
+    return field;
+}
+
+@fragment
+fn fs_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
+    let glass = load_backdrop(input.instance_id);
+    let pixel = input.position.xy;
+    let field = merged_glass_field(pixel, glass);
+    let coverage = saturate(0.5 - field.distance) * glass.opacity;
+    if (coverage <= 0.0) {
+        discard;
+    }
+
+    let liquid = glass.shape_count > 0u;
+    let depth = max(0.0, -field.distance);
+    let width = max(glass.rim_width, 0.001);
+    let interior = smoothstep(0.0, width, depth);
+    var bend = 1.0 - interior;
+    if (liquid) {
+        let u = saturate(1.0 - depth / width);
+        bend = 1.0 - sqrt(max(0.0, 1.0 - u * u));
+    }
+    let offset = -field.normal * (glass.displacement * bend);
     let center = pixel + offset;
     var color = backdrop_sample(center);
-    if (glass.dispersion > 0.0 && rim > 0.0) {
+    if (glass.dispersion > 0.0 && bend > 0.0) {
         let spread = offset * glass.dispersion;
         color.r = backdrop_sample(center + spread).r;
         color.b = backdrop_sample(center - spread).b;
     }
 
     if (glass.blur_radius > 0.0) {
-        let x = vec2<f32>(glass.blur_radius, 0.0);
-        let y = x.yx;
-        let axial = backdrop_sample(center + x) + backdrop_sample(center - x)
-            + backdrop_sample(center + y) + backdrop_sample(center - y);
-        let diagonal = backdrop_sample(center + x + y) + backdrop_sample(center - x - y)
-            + backdrop_sample(center + x - y) + backdrop_sample(center - x + y);
-        color = 0.25 * color + 0.125 * axial + 0.0625 * diagonal;
+        if (liquid && any(textureDimensions(t_blurred) != textureDimensions(t_sprite))) {
+            // The bevel and its dispersion retain full device resolution.
+            let soft = textureSampleLevel(t_blurred, s_blurred, center / globals.viewport_size, 0.0);
+            color = mix(color, soft, interior);
+        } else {
+            let radius = glass.blur_radius * select(1.0, mix(0.45, 1.0, interior), liquid);
+            color = filter_backdrop(center, color, radius);
+        }
     }
 
-    // The target already stores composited pixels. Replacing a mix of these
-    // values avoids applying source-over alpha a second time.
     // Dispersion can fetch red or blue from a more opaque pixel.
     color = vec4<f32>(min(color.rgb, vec3<f32>(color.a)), color.a);
+    if (liquid && glass.highlight > 0.0) {
+        let light = dot(field.normal, vec2<f32>(cos(glass.light_angle), sin(glass.light_angle)));
+        let facing = 0.09 + 0.91 * pow(abs(light), 3.0) * select(0.55, 1.0, light > 0.0);
+        let falloff = 0.8 * exp(-depth * depth / 1.5) + 0.2 * exp(-depth / 3.0);
+        let reflection = saturate(glass.highlight * facing * falloff);
+        color = vec4<f32>(mix(color.rgb, vec3<f32>(color.a), reflection), color.a);
+    }
+
+    // Replace the composited pixel without applying source-over a second time.
     let original = textureLoad(t_sprite, vec2<i32>(pixel), 0);
     return mix(original, color, coverage);
 }

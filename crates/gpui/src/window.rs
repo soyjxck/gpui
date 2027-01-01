@@ -11,13 +11,13 @@ use crate::{
     AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Backdrop, Background,
     BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
     Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
-    Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
-    GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding,
-    KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
-    Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Refraction, Render, RenderGlyphParams, RenderImage,
+    Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, GlassShape, Global,
+    GlobalElementId, GlyphId, GpuSpecs, Hsla, ImageId, InputHandler, InputPreference, IsZero,
+    KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId,
+    LineLayoutIndex, LiquidGlass, Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton,
+    MouseEvent, MouseMoveEvent, MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
+    Priority, PromptButton, PromptLevel, Quad, Refraction, Render, RenderGlyphParams, RenderImage,
     RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
     SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
     SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
@@ -5496,13 +5496,42 @@ impl Window {
 
         let scale = self.scale_factor();
         self.next_frame.scene.insert_primitive(Backdrop {
-            order: 0,
             opacity: self.element_opacity(),
             bounds: self.snap_bounds(bounds),
             content_mask: self.snapped_content_mask(),
             corner_radii: corner_radii.scale(scale),
             refraction: refraction.scale(scale),
+            ..Backdrop::default()
         });
+    }
+
+    /// Paint a liquid glass group over the scene drawn so far. Each group
+    /// of up to four shapes shares a single snapshot and blends into one
+    /// surface. Longer slices are painted in successive groups of four.
+    ///
+    /// Call during paint with the shape bounds and material lengths in logical
+    /// pixels. Shape positions retain fractional pixels for smooth animation.
+    pub fn paint_liquid_glass(&mut self, shapes: &[GlassShape<Pixels>], material: LiquidGlass) {
+        self.invalidator.debug_assert_paint();
+
+        let scale = self.scale_factor();
+        for group in shapes.chunks(4) {
+            let mut panel = Backdrop {
+                opacity: self.element_opacity(),
+                content_mask: self.snapped_content_mask(),
+                refraction: material.refraction.scale(scale),
+                shape_count: group.len() as u32,
+                blend_radius: material.blend_radius * scale,
+                highlight: material.highlight,
+                light_angle: material.light_angle,
+                ..Backdrop::default()
+            };
+            for (target, shape) in panel.shapes.iter_mut().zip(group) {
+                target.bounds = shape.bounds.scale(scale);
+                target.corner_radii = shape.corner_radii.scale(scale);
+            }
+            self.next_frame.scene.insert_primitive(panel);
+        }
     }
 
     /// Paint one or more quads into the scene for the next frame at the current stacking context.
@@ -11361,6 +11390,87 @@ mod tests {
                 });
             });
         });
+    }
+
+    #[gpui::test]
+    fn liquid_groups_preserve_fractional_positions_and_scale_once(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let scale = window.scale_factor();
+            let material = crate::LiquidGlass::default();
+            let shapes = [0., 21., 42., 63., 84.].map(|x| crate::GlassShape {
+                bounds: Bounds::new(point(px(10.25 + x), px(10.5)), size(px(20.), px(24.))),
+                corner_radii: px(5.).into(),
+            });
+            let mask = ContentMask {
+                bounds: Bounds::new(point(px(14.), px(12.)), size(px(100.), px(16.))),
+            };
+            window.with_content_mask(Some(mask), |window| {
+                window.with_element_opacity(Some(0.5), |window| {
+                    let index = window.next_frame.scene.len();
+                    window.paint_liquid_glass(&[], material);
+                    window.paint_liquid_glass(&shapes, material);
+                    let scene = &window.next_frame.scene;
+                    assert_eq!(scene.len(), index + 2);
+                    let mut replay = crate::Scene::default();
+                    replay.replay(index..scene.len(), scene);
+                    assert_eq!(replay.backdrops.len(), 2);
+                    let panel = replay.backdrops[0];
+                    assert_eq!(panel.shape_count, 4);
+                    assert_eq!(panel.shapes[0].bounds, shapes[0].bounds.scale(scale));
+                    assert_eq!(
+                        panel.shapes[3].corner_radii.top_left,
+                        ScaledPixels(5. * scale)
+                    );
+                    assert_eq!(panel.opacity, 0.5);
+                    assert_eq!(panel.content_mask.bounds, window.cover_bounds(mask.bounds));
+                    assert_eq!(panel.refraction.blur_radius, 2.5 * scale);
+                    assert_eq!(panel.blend_radius, 14. * scale);
+                    assert_eq!(panel.light_angle, material.light_angle);
+                    assert_eq!(panel.highlight, material.highlight);
+                    assert_eq!(replay.backdrops[1].shape_count, 1);
+                    assert_eq!(
+                        replay.backdrops[1].shapes[0].bounds,
+                        shapes[4].bounds.scale(scale)
+                    );
+                    assert!(panel.order < replay.backdrops[1].order);
+                });
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn styled_liquid_glass_paints_once_before_its_tint(cx: &mut TestAppContext) {
+        struct Panel;
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().bg(crate::red()).child(
+                    div()
+                        .size(px(80.))
+                        .opacity(0.75)
+                        .backdrop_refraction(crate::Refraction::default())
+                        .liquid_glass(crate::LiquidGlass::default())
+                        .bg(crate::rgba(0xffffff40)),
+                )
+            }
+        }
+
+        let handle = cx.add_window(|_, _| Panel);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            let scene = &window.rendered_frame.scene;
+            assert_eq!(scene.backdrops.len(), 1);
+            assert_eq!(scene.backdrops[0].shape_count, 1);
+            assert_eq!(scene.backdrops[0].opacity, 0.75);
+            assert_eq!(
+                scene
+                    .batches()
+                    .map(|batch| batch.label())
+                    .collect::<Vec<_>>(),
+                ["quads (1)", "backdrops (1)", "quads (1)"]
+            );
+        })
+        .unwrap();
     }
 
     #[gpui::test]

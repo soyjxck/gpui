@@ -217,16 +217,17 @@ impl Scene {
     }
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
-        self.try_insert_primitive(primitive.into());
+        let mut primitive = primitive.into();
+        if let Primitive::Backdrop(backdrop) = &mut primitive
+            && !Rc::make_mut(backdrop).normalize()
+        {
+            return;
+        }
+        self.try_insert_primitive(primitive);
     }
 
-    /// Returns whether the primitive was kept, rather than clipped away.
-    fn try_insert_primitive(&mut self, mut primitive: Primitive) -> bool {
-        if let Primitive::Backdrop(backdrop) = &mut primitive
-            && !backdrop.normalize()
-        {
-            return false;
-        }
+    /// Insert a prepared primitive and return whether it survived clipping.
+    fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             return false;
@@ -270,7 +271,7 @@ impl Scene {
         match primitive {
             Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..shadow }),
             Primitive::Quad(quad) => self.quads.push(Quad { order, ..quad }),
-            Primitive::Backdrop(backdrop) => self.backdrops.push(Backdrop { order, ..backdrop }),
+            Primitive::Backdrop(backdrop) => self.backdrops.push(Backdrop { order, ..*backdrop }),
             Primitive::Path(mut path) => {
                 path.order = order;
                 self.paths.push(path);
@@ -309,7 +310,9 @@ impl Scene {
                     {
                         self.insert_animated_sprite(*sprite, *animation);
                     } else {
-                        self.insert_primitive(primitive.clone());
+                        // The recording has already been normalized. Share the
+                        // panel geometry and sample the new scene at draw time.
+                        self.try_insert_primitive(primitive.clone());
                     }
                 }
                 PaintOperation::StartLayer => self.push_layer(),
@@ -515,7 +518,9 @@ pub(crate) enum PaintOperation {
 pub enum Primitive {
     Shadow(Shadow),
     Quad(Quad),
-    Backdrop(Backdrop),
+    /// Shared geometry keeps the 216-byte panel out of every paint record.
+    /// Pass a [`Backdrop`] directly to [`Scene::insert_primitive`] to wrap it.
+    Backdrop(Rc<Backdrop>),
     Path(PaintedPath),
     Underline(Underline),
     MonochromeSprite(MonochromeSprite),
@@ -940,6 +945,42 @@ impl Default for Refraction {
     }
 }
 
+/// A rounded rectangle in a [`LiquidGlass`] group. Supply logical pixels to
+/// [`Window::paint_liquid_glass`](crate::Window::paint_liquid_glass).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct GlassShape<T: Clone + Debug + Default + PartialEq> {
+    /// Unclipped rectangle.
+    pub bounds: Bounds<T>,
+    /// Radius of each corner.
+    pub corner_radii: Corners<T>,
+}
+
+/// A refractive material with a curved bevel, directional highlights and
+/// smooth joins between shapes in the same group.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct LiquidGlass {
+    /// Optical properties of the panel, with lengths in logical pixels.
+    pub refraction: Refraction,
+    /// Smoothing distance in logical pixels. Zero keeps the outlines distinct.
+    pub blend_radius: f32,
+    /// Intensity of the reflected light, from 0 to 1.
+    pub highlight: f32,
+    /// Direction of the light in radians, measured from the positive x-axis.
+    pub light_angle: f32,
+}
+
+impl Default for LiquidGlass {
+    fn default() -> Self {
+        Self {
+            refraction: Refraction::default(),
+            blend_radius: 14.,
+            highlight: 0.58,
+            light_angle: -2.25,
+        }
+    }
+}
+
 /// A rounded panel that refracts the scene drawn behind it.
 #[derive(Debug, Copy, Clone)]
 #[repr(C)]
@@ -956,9 +997,54 @@ pub struct Backdrop {
     pub corner_radii: Corners<ScaledPixels>,
     /// Optical properties in device pixels.
     pub refraction: Refraction,
+    /// Number of liquid shapes in the group. Zero selects a plain refractive panel.
+    pub shape_count: u32,
+    /// Smoothing distance in device pixels.
+    pub blend_radius: f32,
+    /// Intensity of the reflected light, from 0 to 1.
+    pub highlight: f32,
+    /// Direction of the light in radians.
+    pub light_angle: f32,
+    /// Unclipped liquid shapes in device pixels, in paint order.
+    pub shapes: [GlassShape<ScaledPixels>; 4],
+}
+
+impl Default for Backdrop {
+    fn default() -> Self {
+        Self {
+            order: 0,
+            opacity: 1.,
+            bounds: Bounds::default(),
+            content_mask: ContentMask::default(),
+            corner_radii: Corners::default(),
+            refraction: Refraction::default(),
+            shape_count: 0,
+            blend_radius: 0.,
+            highlight: 0.,
+            light_angle: 0.,
+            shapes: [GlassShape::default(); 4],
+        }
+    }
 }
 
 impl Backdrop {
+    /// Downsampling factor for a liquid panel's blur texture. Small or
+    /// nearly clear panels retain the original pixel grid.
+    pub fn blur_scale(&self) -> u32 {
+        if self.shape_count == 0 || self.refraction.blur_radius < 3. {
+            return 1;
+        }
+        let size = self.bounds.intersect(&self.content_mask.bounds).size;
+        let area = size.width.0 * size.height.0;
+        if area >= 512. * 512. && self.refraction.blur_radius >= 8. {
+            4
+        } else if area >= 256. * 256. {
+            2
+        } else {
+            1
+        }
+    }
+
     /// The region of the current frame to copy before drawing this panel.
     /// The content mask clips the output, but the refraction may sample beyond
     /// that mask. Round outward to include all taps at fractional coordinates.
@@ -975,7 +1061,7 @@ impl Backdrop {
         // Account for the farthest color channel, blur, and bilinear filtering.
         let margin = self.refraction.displacement.abs() * (1. + self.refraction.dispersion)
             + self.refraction.blur_radius
-            + 2.;
+            + 2. * self.blur_scale() as f32;
         if !margin.is_finite() || margin < 0. {
             return None;
         }
@@ -992,36 +1078,70 @@ impl Backdrop {
     /// Validate even panels inserted directly by a custom painter. Keep the
     /// sampling footprint bounded and the edge profile's divisor positive.
     fn normalize(&mut self) -> bool {
-        for bounds in [self.bounds, self.content_mask.bounds] {
-            if !bounds.left().0.is_finite()
-                || !bounds.top().0.is_finite()
-                || !bounds.right().0.is_finite()
-                || !bounds.bottom().0.is_finite()
-            {
-                return false;
-            }
-        }
-        if !self.opacity.is_finite() || self.opacity <= 0. {
+        if !self.opacity.is_finite()
+            || self.opacity <= 0.
+            || !valid_glass_bounds(self.content_mask.bounds)
+        {
             return false;
         }
         self.opacity = self.opacity.min(1.);
-        self.corner_radii = self
-            .corner_radii
-            .map(|radius| ScaledPixels(radius.0.max(0.)))
-            .clamp_radii_for_quad_size(self.bounds.size);
         let finite = |value: f32| if value.is_finite() { value } else { 0. };
         let optics = &mut self.refraction;
         optics.displacement = finite(optics.displacement).clamp(-256., 256.);
         optics.blur_radius = finite(optics.blur_radius).clamp(0., 128.);
         optics.rim_width = finite(optics.rim_width).clamp(0.5, 512.);
         optics.dispersion = finite(optics.dispersion).clamp(0., 1.);
-        true
+        self.blend_radius = finite(self.blend_radius).clamp(0., 512.);
+        self.highlight = finite(self.highlight).clamp(0., 1.);
+        self.light_angle = finite(self.light_angle) % std::f32::consts::TAU;
+
+        if self.shape_count == 0 {
+            self.corner_radii = glass_radii(self.corner_radii, self.bounds.size);
+        } else {
+            // Merge shapes before clipping so even a mask that only exposes
+            // the bridge between two shapes preserves the liquid surface.
+            let mut bounds = Bounds::default();
+            let mut count = 0;
+            for mut shape in self.shapes.into_iter().take(self.shape_count as usize) {
+                if valid_glass_bounds(shape.bounds) {
+                    shape.corner_radii = glass_radii(shape.corner_radii, shape.bounds.size);
+                    bounds = bounds.join(&shape.bounds);
+                    self.shapes[count] = shape;
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                return false;
+            }
+            self.shapes[count..].fill(GlassShape::default());
+            self.shape_count = count as u32;
+            self.corner_radii = Corners::default();
+            // Each smooth minimum can move the contour outward by at most
+            // a quarter of its smoothing radius. Allow one more pixel for AA.
+            let padding = 1. + (count - 1) as f32 * self.blend_radius * 0.25;
+            self.bounds = bounds.dilate(ScaledPixels(padding));
+        }
+        valid_glass_bounds(self.bounds)
     }
+}
+
+fn valid_glass_bounds(bounds: Bounds<ScaledPixels>) -> bool {
+    !bounds.is_empty()
+        && bounds.left().0.is_finite()
+        && bounds.top().0.is_finite()
+        && bounds.right().0.is_finite()
+        && bounds.bottom().0.is_finite()
+}
+
+fn glass_radii(radii: Corners<ScaledPixels>, size: Size<ScaledPixels>) -> Corners<ScaledPixels> {
+    radii
+        .map(|radius| ScaledPixels(radius.0.max(0.)))
+        .clamp_radii_for_quad_size(size)
 }
 
 impl From<Backdrop> for Primitive {
     fn from(backdrop: Backdrop) -> Self {
-        Primitive::Backdrop(backdrop)
+        Primitive::Backdrop(Rc::new(backdrop))
     }
 }
 
@@ -1520,7 +1640,7 @@ mod tests {
             content_mask: ContentMask { bounds: square(x) },
             corner_radii: Corners::default(),
             opacity: 0.75,
-            refraction: Refraction::default(),
+            ..Backdrop::default()
         }
     }
 
@@ -1615,6 +1735,116 @@ mod tests {
             panel.sample_bounds(size(DevicePixels(20), DevicePixels(50))),
             None
         );
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn glass_keeps_ordinary_paint_records_compact() {
+        // The existing quad already occupies 160 bytes on 64-bit platforms.
+        assert!(std::mem::size_of::<Primitive>() <= 160);
+        assert!(std::mem::size_of::<PaintOperation>() <= 160);
+    }
+
+    #[test]
+    fn liquid_blur_resolution_follows_visible_area_and_filter_radius() {
+        let bounds = Bounds::new(
+            point(ScaledPixels(40.), ScaledPixels(40.)),
+            size(ScaledPixels(512.), ScaledPixels(512.)),
+        );
+        let mut panel = Backdrop {
+            bounds,
+            content_mask: ContentMask { bounds },
+            shape_count: 1,
+            refraction: Refraction {
+                displacement: 0.,
+                blur_radius: 8.,
+                ..Refraction::default()
+            },
+            ..Backdrop::default()
+        };
+        assert_eq!(panel.blur_scale(), 4);
+        // The copy includes the blur radius and two reduced-resolution texels.
+        assert_eq!(
+            panel.sample_bounds(size(DevicePixels(600), DevicePixels(600))),
+            Some(Bounds::from_corners(
+                point(DevicePixels(24), DevicePixels(24)),
+                point(DevicePixels(568), DevicePixels(568)),
+            ))
+        );
+        panel.content_mask.bounds.size = size(ScaledPixels(256.), ScaledPixels(256.));
+        assert_eq!(panel.blur_scale(), 2);
+        panel.content_mask.bounds.size.width = ScaledPixels(255.);
+        assert_eq!(panel.blur_scale(), 1);
+        panel.content_mask.bounds = bounds;
+        panel.refraction.blur_radius = 3.;
+        assert_eq!(panel.blur_scale(), 2);
+        panel.refraction.blur_radius = 2.99;
+        assert_eq!(panel.blur_scale(), 1);
+        panel.refraction.blur_radius = 32.;
+        panel.shape_count = 0;
+        assert_eq!(panel.blur_scale(), 1);
+    }
+
+    #[test]
+    fn liquid_shapes_merge_before_clipping_and_replay_as_one_draw() {
+        assert_eq!(std::mem::size_of::<Backdrop>(), 216);
+        assert_eq!(std::mem::offset_of!(Backdrop, shapes), 88);
+        let shape = |x| GlassShape {
+            bounds: square(x),
+            corner_radii: Corners::all(ScaledPixels(20.)),
+        };
+        // Only the bridge between the shapes is inside the clip.
+        let mask = Bounds::new(
+            point(ScaledPixels(10.), ScaledPixels(0.)),
+            size(ScaledPixels(1.), ScaledPixels(10.)),
+        );
+        let mut scene = Scene::default();
+        scene.push_layer();
+        scene.insert_primitive(quad(0.));
+        scene.insert_primitive(Backdrop {
+            content_mask: ContentMask { bounds: mask },
+            shape_count: u32::MAX,
+            shapes: [
+                shape(0.),
+                shape(f32::NAN),
+                shape(11.),
+                GlassShape::default(),
+            ],
+            blend_radius: 20.,
+            highlight: 2.,
+            light_angle: f32::INFINITY,
+            ..Backdrop::default()
+        });
+        scene.insert_primitive(quad(11.));
+        scene.pop_layer();
+
+        let mut replay = Scene::default();
+        replay.replay(0..scene.len(), &scene);
+        assert_eq!(
+            batch_labels(&mut replay),
+            ["quads (1)", "backdrops (1)", "quads (1)"]
+        );
+        let recorded_panel = |scene: &Scene| match &scene.paint_operations[2] {
+            PaintOperation::Primitive(Primitive::Backdrop(panel)) => Rc::clone(panel),
+            _ => panic!("expected a single glass recording after the first quad"),
+        };
+        assert!(Rc::ptr_eq(
+            &recorded_panel(&scene),
+            &recorded_panel(&replay)
+        ));
+        let panel = replay.backdrops[0];
+        assert_eq!(
+            panel.bounds,
+            square(0.).join(&square(11.)).dilate(ScaledPixels(6.))
+        );
+        assert_eq!(panel.content_mask.bounds, mask);
+        assert_eq!(panel.shape_count, 2);
+        assert_eq!(panel.shapes[0].bounds, square(0.));
+        assert_eq!(panel.shapes[1].bounds, square(11.));
+        assert_eq!(panel.shapes[1].corner_radii, Corners::all(ScaledPixels(5.)));
+        assert_eq!(panel.shapes[2], GlassShape::default());
+        assert_eq!(panel.highlight, 1.);
+        assert_eq!(panel.light_angle, 0.);
     }
 
     #[test]

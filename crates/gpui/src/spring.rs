@@ -20,6 +20,32 @@ pub struct SpringConfig {
 }
 
 impl SpringConfig {
+    // Preset tuning adapted from Mohammad Amara's rust-glass 0.5.1.
+    // See LICENSE-rust-glass in the repository root.
+    /// A responsive spring with a small bounce for pressing and releasing controls.
+    pub const PRESS: Self = Self::from_response(0.36, 0.62);
+
+    /// A more damped spring for smoothly moving a control toward its target.
+    pub const SMOOTH: Self = Self::from_response(0.38, 0.86);
+
+    /// Creates a unit-mass spring from its undamped period in seconds and
+    /// damping ratio. Shorter periods move faster. A ratio of 1 is critically
+    /// damped, while ratios below 1 allow overshoot.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the response is nonpositive or the damping ratio is negative,
+    /// or if the resulting physical parameters are non-finite or underflow to
+    /// zero stiffness.
+    pub const fn from_response(response_seconds: f32, damping_ratio: f32) -> Self {
+        let omega = std::f32::consts::TAU / response_seconds;
+        let stiffness = omega * omega;
+        let damping = 2. * damping_ratio * omega;
+        assert!(response_seconds > 0. && stiffness.is_finite() && stiffness > 0.);
+        assert!(damping_ratio >= 0. && damping.is_finite());
+        Self::new(stiffness, damping, 1.)
+    }
+
     /// Creates a spring from its physical parameters.
     pub const fn new(stiffness: f32, damping: f32, mass: f32) -> Self {
         Self {
@@ -617,6 +643,40 @@ mod tests {
     use super::*;
 
     const EPSILON: f32 = 1e-4;
+
+    #[test]
+    fn response_presets_recover_their_period_and_damping_ratio() {
+        for (config, period, ratio) in [
+            (SpringConfig::PRESS, 0.36, 0.62),
+            (SpringConfig::SMOOTH, 0.38, 0.86),
+            (SpringConfig::from_response(0.5, 1.), 0.5, 1.),
+        ] {
+            let (omega, damping_ratio) = config.canonical();
+            assert_eq!(config.mass, 1.);
+            assert!((std::f32::consts::TAU / omega - period).abs() < EPSILON);
+            assert!((damping_ratio - ratio).abs() < EPSILON);
+        }
+    }
+
+    #[test]
+    fn press_overshoots_more_than_smooth_and_release_preserves_velocity() {
+        let rest = SpringState::default();
+        let press = SpringConfig::PRESS;
+        let smooth = SpringConfig::SMOOTH;
+        let peak = press.step(rest, 1., 0.23);
+        assert!(peak.position > 1.05);
+        assert!(smooth.step(rest, 1., 0.23).position < 1.);
+
+        // Release mid-press. Momentum carries the control forward briefly
+        // before it reverses direction and settles back at rest.
+        let held = press.step(rest, 1., 0.08);
+        assert!(held.position > 0. && held.position < 1.);
+        assert_eq!(smooth.step(held, 0., 0.), held);
+        let released = smooth.step(held, 0., 1. / 120.);
+        assert!(released.position > held.position);
+        assert!(smooth.step(released, 0., 0.1).velocity < 0.);
+        assert!(smooth.is_settled(smooth.step(released, 0., 1.), 0., EPSILON));
+    }
 
     #[test]
     fn spring_targets_resolve_typed_outputs() {

@@ -27,23 +27,24 @@ use windows::{
         Graphics::{
             Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
             Direct3D11::{
-                D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_SHADER_RESOURCE,
-                D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC1_COLOR,
-                D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR,
-                D3D11_BLEND_ZERO, D3D11_BOX, D3D11_BUFFER_DESC, D3D11_CLEAR_DEPTH,
-                D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
-                D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER, D3D11_CPU_ACCESS_WRITE,
-                D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
-                D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK,
-                D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_FILL_SOLID,
-                D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FLOAT32_MAX, D3D11_MAP_WRITE_DISCARD,
-                D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC,
-                D3D11_STENCIL_OP_KEEP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
-                D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState,
-                ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device,
-                ID3D11DeviceContext, ID3D11DeviceContext1, ID3D11PixelShader,
-                ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
-                ID3D11Texture2D, ID3D11VertexShader, ID3DUserDefinedAnnotation,
+                D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET,
+                D3D11_BIND_SHADER_RESOURCE, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA,
+                D3D11_BLEND_INV_SRC1_COLOR, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+                D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR, D3D11_BLEND_ZERO, D3D11_BOX,
+                D3D11_BUFFER_DESC, D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL,
+                D3D11_COLOR_WRITE_ENABLE_ALPHA, D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER,
+                D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK,
+                D3D11_DEFAULT_STENCIL_WRITE_MASK, D3D11_DEPTH_STENCIL_DESC,
+                D3D11_DEPTH_STENCILOP_DESC, D3D11_DEPTH_WRITE_MASK, D3D11_DEPTH_WRITE_MASK_ALL,
+                D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                D3D11_FLOAT32_MAX, D3D11_MAP_WRITE_DISCARD, D3D11_RASTERIZER_DESC,
+                D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_SAMPLER_DESC, D3D11_STENCIL_OP_KEEP,
+                D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+                D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer,
+                ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
+                ID3D11DeviceContext1, ID3D11PixelShader, ID3D11RenderTargetView,
+                ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+                ID3DUserDefinedAnnotation,
             },
             DirectComposition::{
                 DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
@@ -111,7 +112,8 @@ struct DirectXResources {
     swap_chain: IDXGISwapChain1,
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
-    backdrop_snapshot: Option<BackdropSnapshot>,
+    backdrop_snapshot: Option<BackdropTexture>,
+    backdrop_blurs: [Option<BackdropTexture>; 2],
     depth_stencil_texture: ID3D11Texture2D,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
 
@@ -119,17 +121,22 @@ struct DirectXResources {
     viewport: D3D11_VIEWPORT,
 }
 
-/// A shader-readable copy of the swap chain, reused until the viewport changes.
-struct BackdropSnapshot {
+/// A full-size snapshot or a reduced blur target, reused until the viewport changes.
+struct BackdropTexture {
     texture: ID3D11Texture2D,
     view: Option<ID3D11ShaderResourceView>,
+    target: Option<ID3D11RenderTargetView>,
 }
 
-impl BackdropSnapshot {
-    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+impl BackdropTexture {
+    fn new(device: &ID3D11Device, width: u32, height: u32, scale: u32) -> Result<Self> {
+        let mut flags = D3D11_BIND_SHADER_RESOURCE;
+        if scale > 1 {
+            flags |= D3D11_BIND_RENDER_TARGET;
+        }
         let desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
+            Width: width.div_ceil(scale),
+            Height: height.div_ceil(scale),
             MipLevels: 1,
             ArraySize: 1,
             Format: RENDER_TARGET_FORMAT,
@@ -138,7 +145,7 @@ impl BackdropSnapshot {
                 Quality: 0,
             },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            BindFlags: flags.0 as u32,
             ..Default::default()
         };
         let mut texture = None;
@@ -151,7 +158,75 @@ impl BackdropSnapshot {
         // The default view covers its sole mip level and slice.
         unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut view))? };
         anyhow::ensure!(view.is_some(), "missing backdrop texture view");
-        Ok(Self { texture, view })
+        let mut target = None;
+        if scale > 1 {
+            // SAFETY: Only reduced textures have render-target binding. The view
+            // uses their sole mip level and is retained with its texture.
+            unsafe { device.CreateRenderTargetView(&texture, None, Some(&mut target))? };
+            anyhow::ensure!(target.is_some(), "missing backdrop blur target");
+        }
+        Ok(Self {
+            texture,
+            view,
+            target,
+        })
+    }
+}
+
+/// The reduced pass shares the panel's instances, sampler and replacement blend.
+struct BackdropBlurShaders {
+    vertex: ID3D11VertexShader,
+    fragment: ID3D11PixelShader,
+}
+
+impl BackdropBlurShaders {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        Ok(Self {
+            vertex: create_vertex_shader(
+                device,
+                shader_bytes(ShaderModule::BackdropBlur, ShaderStage::Vertex)?,
+            )?,
+            fragment: create_fragment_shader(
+                device,
+                shader_bytes(ShaderModule::BackdropBlur, ShaderStage::Fragment)?,
+            )?,
+        })
+    }
+
+    fn draw(
+        &self,
+        context: &ID3D11DeviceContext,
+        pipeline: &PipelineState<Backdrop>,
+        reduced: &BackdropTexture,
+        region: &D3D11_BOX,
+        scale: u32,
+    ) {
+        let left = region.left / scale;
+        let top = region.top / scale;
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: left as f32,
+            TopLeftY: top as f32,
+            Width: (region.right.div_ceil(scale) - left) as f32,
+            Height: (region.bottom.div_ceil(scale) - top) as f32,
+            MaxDepth: 1.,
+            ..Default::default()
+        };
+        set_pipeline_state(
+            context,
+            slice::from_ref(&pipeline.instances.view),
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+            &self.vertex,
+            &self.fragment,
+            &pipeline.blend_state,
+            &pipeline.depth_stencil_state,
+        );
+        // SAFETY: Outward rounding stays within the ceil-divided texture size.
+        // The full-resolution source is distinct from this output and bound at t0.
+        unsafe {
+            context.OMSetRenderTargets(Some(slice::from_ref(&reduced.target)), None);
+            context.RSSetViewports(Some(slice::from_ref(&viewport)));
+            context.Draw(4, 0);
+        }
     }
 }
 
@@ -160,6 +235,7 @@ struct DirectXRenderPipelines {
     quad_pipeline: PipelineState<Quad>,
     opaque_quad_pipeline: OpaqueQuadPipeline,
     backdrop_pipeline: Option<PipelineState<Backdrop>>,
+    backdrop_blur_shaders: Option<BackdropBlurShaders>,
     path_tile_pipeline: PipelineState<PathTile>,
     path_curves: StructuredBuffer<PathCurve>,
     path_paints: StructuredBuffer<PathPaint>,
@@ -852,11 +928,36 @@ impl D3D11Renderer {
             };
             let snapshot = match &resources.backdrop_snapshot {
                 Some(snapshot) => snapshot,
-                None => resources.backdrop_snapshot.insert(BackdropSnapshot::new(
+                None => resources.backdrop_snapshot.insert(BackdropTexture::new(
                     &devices.device,
                     self.width,
                     self.height,
+                    1,
                 )?),
+            };
+            let scale = backdrops[index].blur_scale();
+            let blur = match scale {
+                2 | 4 => {
+                    let shaders = match &self.pipelines.backdrop_blur_shaders {
+                        Some(shaders) => shaders,
+                        None => self
+                            .pipelines
+                            .backdrop_blur_shaders
+                            .insert(BackdropBlurShaders::new(&devices.device)?),
+                    };
+                    let slot = &mut resources.backdrop_blurs[if scale == 2 { 0 } else { 1 }];
+                    let reduced = match slot {
+                        Some(texture) => texture,
+                        None => slot.insert(BackdropTexture::new(
+                            &devices.device,
+                            self.width,
+                            self.height,
+                            scale,
+                        )?),
+                    };
+                    Some((shaders, reduced))
+                }
+                _ => None,
             };
             let region = D3D11_BOX {
                 left: bounds.left().0 as u32,
@@ -866,12 +967,22 @@ impl D3D11Renderer {
                 bottom: bounds.bottom().0 as u32,
                 back: 1,
             };
+            pipeline.ensure_range(index as u32, 1)?;
+            update_buffer(
+                context,
+                batch_params,
+                &[BatchParams {
+                    start_index: index as u32,
+                    blur_scale: scale as f32,
+                    ..Default::default()
+                }],
+            )?;
 
             // Refresh after every draw so overlapping lenses see each other. Keeping
             // the viewport coordinates lets the sampler clamp at the window edges.
             // SAFETY: Both textures have the same dimensions and format. sample_bounds
-            // clips the source and destination to this viewport. draw_range_with_texture
-            // unbinds the snapshot before it can be written again.
+            // clips the source and destination to this viewport. The previous draw
+            // unbound both shader inputs before they could be written again.
             unsafe {
                 context.OMSetRenderTargets(None, None);
                 context.CopySubresourceRegion(
@@ -884,19 +995,39 @@ impl D3D11Renderer {
                     0,
                     Some(&region),
                 );
+                context.PSSetSamplers(0, Some(slice::from_ref(&self.globals.sampler)));
+                context.PSSetShaderResources(0, Some(slice::from_ref(&snapshot.view)));
+            }
+            let filtered = if let Some((shaders, reduced)) = blur {
+                shaders.draw(context, pipeline, reduced, &region, scale);
+                // SAFETY: Restore the swap-chain viewport after drawing the reduced
+                // region. Glass frames have no prepass and always pass depth at 1.
+                unsafe { context.RSSetViewports(Some(slice::from_ref(&resources.viewport))) };
+                reduced
+            } else {
+                snapshot
+            };
+            set_pipeline_state(
+                context,
+                slice::from_ref(&pipeline.instances.view),
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+                &pipeline.vertex,
+                &pipeline.fragment,
+                &pipeline.blend_state,
+                &pipeline.depth_stencil_state,
+            );
+            // SAFETY: Switching back to the swap chain releases the reduced output
+            // before binding it as an input. Slots 1–3 hold the instances and paths.
+            unsafe {
                 context.OMSetRenderTargets(
                     Some(slice::from_ref(&resources.render_target_view)),
                     resources.depth_stencil_view.as_ref(),
                 );
+                context.PSSetShaderResources(4, Some(slice::from_ref(&filtered.view)));
+                context.Draw(4, 0);
+                context.PSSetShaderResources(0, Some(&[None]));
+                context.PSSetShaderResources(4, Some(&[None]));
             }
-            pipeline.draw_range_with_texture(
-                context,
-                slice::from_ref(&snapshot.view),
-                batch_params,
-                slice::from_ref(&self.globals.sampler),
-                index as u32,
-                1,
-            )?;
         }
         Ok(())
     }
@@ -1124,6 +1255,7 @@ impl DirectXResources {
             render_target: Some(render_target),
             render_target_view,
             backdrop_snapshot: None,
+            backdrop_blurs: [None, None],
             depth_stencil_texture,
             depth_stencil_view,
             viewport,
@@ -1147,6 +1279,7 @@ impl DirectXResources {
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
         self.backdrop_snapshot = None;
+        self.backdrop_blurs = [None, None];
         self.depth_stencil_texture = depth_stencil_texture;
         self.depth_stencil_view = depth_stencil_view;
         self.viewport = viewport;
@@ -1214,6 +1347,7 @@ impl DirectXRenderPipelines {
             quad_pipeline,
             opaque_quad_pipeline,
             backdrop_pipeline: None,
+            backdrop_blur_shaders: None,
             path_tile_pipeline,
             path_curves,
             path_paints,
@@ -1296,7 +1430,8 @@ struct GlobalParams {
 #[repr(C, align(16))]
 struct BatchParams {
     start_index: u32,
-    _padding: [u32; 3],
+    blur_scale: f32,
+    _padding: [u32; 2],
 }
 
 struct StructuredBuffer<T> {
@@ -1877,7 +2012,7 @@ fn update_batch_start(
         buffer,
         &[BatchParams {
             start_index: first_instance,
-            _padding: [0; 3],
+            ..Default::default()
         }],
     )
 }
@@ -1922,6 +2057,7 @@ pub(crate) mod shader_resources {
         Quad,
         OpaqueQuad,
         Backdrop,
+        BackdropBlur,
         Shadow,
         Underline,
         PathTile,
@@ -1950,6 +2086,12 @@ pub(crate) mod shader_resources {
             (ShaderModule::OpaqueQuad, ShaderStage::Fragment) => compiled_shader!("opaque_quad_ps"),
             (ShaderModule::Backdrop, ShaderStage::Vertex) => compiled_shader!("backdrop_vs"),
             (ShaderModule::Backdrop, ShaderStage::Fragment) => compiled_shader!("backdrop_ps"),
+            (ShaderModule::BackdropBlur, ShaderStage::Vertex) => {
+                compiled_shader!("backdrop_blur_vs")
+            }
+            (ShaderModule::BackdropBlur, ShaderStage::Fragment) => {
+                compiled_shader!("backdrop_blur_ps")
+            }
             (ShaderModule::Shadow, ShaderStage::Vertex) => compiled_shader!("shadow_vs"),
             (ShaderModule::Shadow, ShaderStage::Fragment) => compiled_shader!("shadow_ps"),
             (ShaderModule::Underline, ShaderStage::Vertex) => compiled_shader!("underline_vs"),

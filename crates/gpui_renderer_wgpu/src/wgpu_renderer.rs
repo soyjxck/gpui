@@ -72,12 +72,30 @@ struct GlobalParams {
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+const BLUR_SCALES: [u32; 2] = [2, 4];
+
 struct BackdropTexture {
     view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
 }
 
 impl BackdropTexture {
+    fn clip_to_sample_bounds(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        bounds: Bounds<DevicePixels>,
+        viewport: Size<DevicePixels>,
+    ) {
+        let target = self.view.texture();
+        let width = viewport.width.0 as u32;
+        let height = viewport.height.0 as u32;
+        let x = bounds.left().0 as u32 * target.width() / width;
+        let y = bounds.top().0 as u32 * target.height() / height;
+        let right = (bounds.right().0 as u32 * target.width()).div_ceil(width);
+        let bottom = (bounds.bottom().0 as u32 * target.height()).div_ceil(height);
+        pass.set_scissor_rect(x, y, right - x, bottom - y);
+    }
+
     fn capture(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -161,6 +179,7 @@ struct WgpuPipelines {
     quads: wgpu::RenderPipeline,
     opaque_quads: wgpu::RenderPipeline,
     backdrops: wgpu::RenderPipeline,
+    backdrop_blur: wgpu::RenderPipeline,
     blit: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
     path_tiles: wgpu::RenderPipeline,
@@ -267,6 +286,8 @@ struct WgpuRendererCore {
     // final backdrop. Only earlier backdrops need a separate snapshot.
     backdrop_target: Option<BackdropTexture>,
     backdrop_snapshot: Option<BackdropTexture>,
+    // One reusable target for each reduced resolution used this frame.
+    backdrop_blur: [Option<BackdropTexture>; BLUR_SCALES.len()],
     /// Read by the headless renderer to create its render target.
     #[cfg(all(
         not(target_family = "wasm"),
@@ -839,13 +860,13 @@ impl WgpuRendererCore {
                                fs_entry: &str,
                                globals_layout: &wgpu::BindGroupLayout,
                                data_layout: &wgpu::BindGroupLayout,
-                               texture_layout: Option<&wgpu::BindGroupLayout>,
+                               texture_layouts: &[&wgpu::BindGroupLayout],
                                topology: wgpu::PrimitiveTopology,
                                color_targets: &[Option<wgpu::ColorTargetState>],
-                               depth_write_enabled: bool,
+                               depth_write_enabled: Option<bool>,
                                module: &wgpu::ShaderModule| {
             let mut bind_group_layouts = vec![Some(globals_layout), Some(data_layout)];
-            bind_group_layouts.extend(texture_layout.map(Some));
+            bind_group_layouts.extend(texture_layouts.iter().copied().map(Some));
             let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(&format!("{name}_layout")),
                 bind_group_layouts: &bind_group_layouts,
@@ -876,9 +897,9 @@ impl WgpuRendererCore {
                     unclipped_depth: false,
                     conservative: false,
                 },
-                depth_stencil: Some(wgpu::DepthStencilState {
+                depth_stencil: depth_write_enabled.map(|write| wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(depth_write_enabled),
+                    depth_write_enabled: Some(write),
                     depth_compare: Some(wgpu::CompareFunction::Greater),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
@@ -895,10 +916,10 @@ impl WgpuRendererCore {
             "fs_quad",
             &layouts.globals,
             &layouts.instances,
-            None,
+            &[],
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target.clone())],
-            false,
+            Some(false),
             &shader_module,
         );
 
@@ -908,39 +929,59 @@ impl WgpuRendererCore {
             "fs_opaque_quad",
             &layouts.globals,
             &layouts.instances,
-            None,
+            &[],
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(wgpu::ColorTargetState {
                 format: surface_format,
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
-            true,
+            Some(true),
             &shader_module,
         );
 
-        // Both passes replace pixels, including alpha. The refraction shader
-        // mixes its sample with the original pixel for opacity and coverage.
-        let backdrop_pipeline = |name, vertex, fragment| {
-            create_pipeline(
-                name,
-                vertex,
-                fragment,
-                &layouts.globals,
-                &layouts.instances,
-                Some(&layouts.texture),
-                wgpu::PrimitiveTopology::TriangleStrip,
-                &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                false,
-                &shader_module,
-            )
-        };
-        let backdrops = backdrop_pipeline("backdrops", "vs_backdrop", "fs_backdrop");
-        let blit = backdrop_pipeline("blit", "vs_blit", "fs_blit");
+        // Replace pixels, including alpha. The final shader mixes its sample
+        // with the original pixel for opacity and coverage.
+        let backdrop_pipeline =
+            |name, vertex, fragment, textures: &[&wgpu::BindGroupLayout], depth| {
+                create_pipeline(
+                    name,
+                    vertex,
+                    fragment,
+                    &layouts.globals,
+                    &layouts.instances,
+                    textures,
+                    wgpu::PrimitiveTopology::TriangleStrip,
+                    &[Some(wgpu::ColorTargetState {
+                        format: surface_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    depth,
+                    &shader_module,
+                )
+            };
+        let backdrops = backdrop_pipeline(
+            "backdrops",
+            "vs_backdrop",
+            "fs_backdrop",
+            &[&layouts.texture, &layouts.texture],
+            Some(false),
+        );
+        let backdrop_blur = backdrop_pipeline(
+            "backdrop_blur",
+            "vs_backdrop_blur",
+            "fs_backdrop_blur",
+            &[&layouts.texture],
+            None,
+        );
+        let blit = backdrop_pipeline(
+            "blit",
+            "vs_blit",
+            "fs_blit",
+            &[&layouts.texture],
+            Some(false),
+        );
 
         let shadows = create_pipeline(
             "shadows",
@@ -948,10 +989,10 @@ impl WgpuRendererCore {
             "fs_shadow",
             &layouts.globals,
             &layouts.instances,
-            None,
+            &[],
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target.clone())],
-            false,
+            Some(false),
             &shader_module,
         );
 
@@ -961,10 +1002,10 @@ impl WgpuRendererCore {
             "fs_path_tile",
             &layouts.globals,
             &layouts.path_tiles,
-            None,
+            &[],
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target.clone())],
-            false,
+            Some(false),
             &shader_module,
         );
 
@@ -974,10 +1015,10 @@ impl WgpuRendererCore {
             "fs_underline",
             &layouts.globals,
             &layouts.instances,
-            None,
+            &[],
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target.clone())],
-            false,
+            Some(false),
             &shader_module,
         );
 
@@ -987,10 +1028,10 @@ impl WgpuRendererCore {
             "fs_mono_sprite",
             &layouts.globals,
             &layouts.instances,
-            Some(&layouts.texture),
+            &[&layouts.texture],
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target.clone())],
-            false,
+            Some(false),
             &shader_module,
         );
 
@@ -1014,14 +1055,14 @@ impl WgpuRendererCore {
                 "fs_subpixel_sprite",
                 &layouts.globals,
                 &layouts.instances,
-                Some(&layouts.texture),
+                &[&layouts.texture],
                 wgpu::PrimitiveTopology::TriangleStrip,
                 &[Some(wgpu::ColorTargetState {
                     format: surface_format,
                     blend: Some(subpixel_blend),
                     write_mask: wgpu::ColorWrites::COLOR,
                 })],
-                false,
+                Some(false),
                 subpixel_module,
             ))
         } else {
@@ -1034,10 +1075,10 @@ impl WgpuRendererCore {
             "fs_poly_sprite",
             &layouts.globals,
             &layouts.instances,
-            Some(&layouts.texture),
+            &[&layouts.texture],
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target.clone())],
-            false,
+            Some(false),
             &shader_module,
         );
 
@@ -1047,10 +1088,10 @@ impl WgpuRendererCore {
             "fs_surface",
             &layouts.globals,
             &layouts.surfaces,
-            None,
+            &[],
             wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target)],
-            false,
+            Some(false),
             &shader_module,
         );
 
@@ -1058,6 +1099,7 @@ impl WgpuRendererCore {
             quads,
             opaque_quads,
             backdrops,
+            backdrop_blur,
             blit,
             shadows,
             path_tiles,
@@ -1376,6 +1418,7 @@ impl WgpuRendererCore {
             depth_texture: None,
             backdrop_target: None,
             backdrop_snapshot: None,
+            backdrop_blur: [None, None],
             #[cfg(all(
                 not(target_family = "wasm"),
                 any(test, feature = "bench-support", feature = "test-support")
@@ -1494,9 +1537,10 @@ impl WgpuRendererCore {
         let backdrops = if opaque_prepass {
             self.backdrop_target = None;
             self.backdrop_snapshot = None;
+            self.backdrop_blur = [None, None];
             None
         } else {
-            self.ensure_backdrop_textures(frame_view.texture(), scene.backdrops.len());
+            self.ensure_backdrop_textures(frame_view.texture(), &scene.backdrops);
             Some(self.write_instance_binding(
                 "backdrops_bind_group",
                 &mut instance_offset,
@@ -1528,7 +1572,7 @@ impl WgpuRendererCore {
             let mut pass = self.begin_main_pass(
                 &mut encoder,
                 target,
-                depth_view,
+                Some(depth_view),
                 wgpu::LoadOp::Clear(clear_color),
                 &mut queries,
             );
@@ -1571,6 +1615,8 @@ impl WgpuRendererCore {
                                 queries.pass_ending(&mut pass);
                             }
                             drop(pass);
+                            let glass = &scene.backdrops[index];
+                            let bounds = glass.sample_bounds(size);
                             let last = index + 1 == scene.backdrops.len();
                             let (source, destination, load) = if last {
                                 // The offscreen target is already a complete snapshot.
@@ -1585,23 +1631,61 @@ impl WgpuRendererCore {
                                     .backdrop_snapshot
                                     .as_ref()
                                     .context("missing backdrop snapshot")?;
-                                if let Some(bounds) = scene.backdrops[index].sample_bounds(size) {
+                                if let Some(bounds) = bounds {
                                     snapshot.capture(&mut encoder, target.texture(), bounds);
                                 }
                                 (snapshot, target, wgpu::LoadOp::Load)
                             };
+                            let pipelines = &self.resources().pipelines;
+                            let scale = glass.blur_scale();
+                            let blurred = if scale > 1
+                                && let Some(bounds) = bounds
+                            {
+                                let reduced = self
+                                    .backdrop_blur
+                                    .iter()
+                                    .zip(BLUR_SCALES)
+                                    .find(|(_, factor)| *factor == scale)
+                                    .and_then(|(texture, _)| texture.as_ref())
+                                    .context("missing reduced backdrop target")?;
+                                let mut blur = self.begin_main_pass(
+                                    &mut encoder,
+                                    &reduced.view,
+                                    None,
+                                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    &mut queries,
+                                );
+                                // Restrict the filter to valid snapshot pixels, with the
+                                // sampling halo and the same normalized UVs as the main pass.
+                                reduced.clip_to_sample_bounds(&mut blur, bounds, size);
+                                blur.set_bind_group(2, &source.bind_group, &[]);
+                                self.draw_instances(
+                                    instances,
+                                    &pipelines.backdrop_blur,
+                                    instance_range(index..index + 1),
+                                    &mut blur,
+                                );
+                                if let Some(queries) = queries.as_deref_mut() {
+                                    queries.pass_ending(&mut blur);
+                                }
+                                reduced
+                            } else {
+                                // At native resolution the shader filters the original
+                                // image in place, without allocating an intermediate.
+                                source
+                            };
                             pass = self.begin_main_pass(
                                 &mut encoder,
                                 destination,
-                                depth_view,
+                                Some(depth_view),
                                 load,
                                 &mut queries,
                             );
                             pass.set_bind_group(2, &source.bind_group, &[]);
-                            let pipelines = &self.resources().pipelines;
                             if last {
                                 self.draw_instances(instances, &pipelines.blit, 0..1, &mut pass);
                             }
+                            pass.set_bind_group(3, &blurred.bind_group, &[]);
                             self.draw_instances(
                                 instances,
                                 &pipelines.backdrops,
@@ -1698,12 +1782,16 @@ impl WgpuRendererCore {
         &self,
         encoder: &'encoder mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
-        depth_view: &wgpu::TextureView,
+        depth_view: Option<&wgpu::TextureView>,
         load: wgpu::LoadOp<wgpu::Color>,
         queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
     ) -> wgpu::RenderPass<'encoder> {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("main_pass"),
+            label: Some(if depth_view.is_some() {
+                "main_pass"
+            } else {
+                "backdrop_blur"
+            }),
             timestamp_writes: queries
                 .as_deref_mut()
                 .and_then(|queries| queries.timestamp_writes()),
@@ -1716,13 +1804,15 @@ impl WgpuRendererCore {
                 },
                 depth_slice: None,
             })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(0.0),
-                    store: wgpu::StoreOp::Discard,
-                }),
-                stencil_ops: None,
+            depth_stencil_attachment: depth_view.map(|view| {
+                wgpu::RenderPassDepthStencilAttachment {
+                    view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }
             }),
             ..Default::default()
         });
@@ -1734,31 +1824,61 @@ impl WgpuRendererCore {
         pass
     }
 
-    fn ensure_backdrop_textures(&mut self, frame: &wgpu::Texture, count: usize) {
-        let matches = |t: &BackdropTexture| {
-            t.view.texture().size() == frame.size() && t.view.texture().format() == frame.format()
+    fn ensure_backdrop_textures(&mut self, frame: &wgpu::Texture, panels: &[gpui::Backdrop]) {
+        let matches = |size| {
+            move |t: &BackdropTexture| {
+                t.view.texture().size() == size && t.view.texture().format() == frame.format()
+            }
         };
-        if !self.backdrop_target.as_ref().is_some_and(matches) {
+        if !self
+            .backdrop_target
+            .as_ref()
+            .is_some_and(matches(frame.size()))
+        {
             self.backdrop_target = Some(self.create_backdrop_texture(
-                frame,
+                frame.format(),
+                frame.size(),
                 "backdrop_target",
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             ));
         }
-        if count == 1 {
+        if panels.len() == 1 {
             self.backdrop_snapshot = None;
-        } else if !self.backdrop_snapshot.as_ref().is_some_and(matches) {
+        } else if !self
+            .backdrop_snapshot
+            .as_ref()
+            .is_some_and(matches(frame.size()))
+        {
             self.backdrop_snapshot = Some(self.create_backdrop_texture(
-                frame,
+                frame.format(),
+                frame.size(),
                 "backdrop_snapshot",
                 wgpu::TextureUsages::COPY_DST,
             ));
+        }
+        for (i, scale) in BLUR_SCALES.into_iter().enumerate() {
+            let size = wgpu::Extent3d {
+                width: frame.width().div_ceil(scale),
+                height: frame.height().div_ceil(scale),
+                depth_or_array_layers: 1,
+            };
+            if !panels.iter().any(|panel| panel.blur_scale() == scale) {
+                self.backdrop_blur[i] = None;
+            } else if !self.backdrop_blur[i].as_ref().is_some_and(matches(size)) {
+                self.backdrop_blur[i] = Some(self.create_backdrop_texture(
+                    frame.format(),
+                    size,
+                    "backdrop_blur",
+                    wgpu::TextureUsages::RENDER_ATTACHMENT,
+                ));
+            }
         }
     }
 
     fn create_backdrop_texture(
         &self,
-        frame: &wgpu::Texture,
+        format: wgpu::TextureFormat,
+        size: wgpu::Extent3d,
         label: &str,
         usage: wgpu::TextureUsages,
     ) -> BackdropTexture {
@@ -1767,11 +1887,11 @@ impl WgpuRendererCore {
             .device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
-                size: frame.size(),
+                size,
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: frame.format(),
+                format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | usage,
                 view_formats: &[],
                 texture_binding_view_dimension: None,
@@ -3180,6 +3300,7 @@ mod tests {
                 rim_width: 8.,
                 dispersion: 0.,
             },
+            ..Default::default()
         }
     }
 
@@ -3296,7 +3417,7 @@ mod tests {
         let mut scene = Scene::default();
         scene.insert_primitive(solid_quad(24., 0., 5., 40., gpui::black().opacity(0.5)));
         scene.insert_primitive(solid_quad(29., 0., 5., 40., gpui::red()));
-        // The second 18-word record starts midway through a texture texel.
+        // The second 54-word record starts midway through a texture texel.
         scene.insert_primitive(glass_panel(0.));
         let mut glass = glass_panel(16.);
         glass.refraction.dispersion = 0.5;
@@ -3312,6 +3433,127 @@ mod tests {
         let image = renderer.read_image()?;
         // Red comes from an opaque stripe while the center has half alpha.
         assert_pixel(&image, 16, 20, [128, 0, 0, 128]);
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn liquid_panel(side: f32) -> gpui::Backdrop {
+        let bounds = solid_quad(0., 0., side, side, gpui::black()).bounds;
+        let mut panel = gpui::Backdrop {
+            bounds,
+            content_mask: ContentMask { bounds },
+            shape_count: 1,
+            refraction: gpui::Refraction {
+                displacement: 0.,
+                blur_radius: 0.,
+                rim_width: 16.,
+                dispersion: 0.,
+            },
+            ..Default::default()
+        };
+        panel.shapes[0].bounds = bounds;
+        panel
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn liquid_glass_merges_facing_edges_and_reflects_directional_light() -> anyhow::Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let mut panel = liquid_panel(140.);
+        panel.shape_count = 4;
+        panel.refraction.displacement = 16.;
+        panel.refraction.rim_width = 8.;
+        for (shape, x) in panel.shapes.iter_mut().zip([8., 36., 80., 108.]) {
+            shape.bounds = solid_quad(x, 8., 24., 24., gpui::black()).bounds;
+            shape.corner_radii = Corners::all(ScaledPixels(12.));
+        }
+        for (blend, expected) in [(0., BLACK), (20., RED)] {
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 32., 40., gpui::red()));
+            scene.insert_primitive(solid_quad(72., 0., 32., 40., gpui::red()));
+            panel.blend_radius = blend;
+            scene.insert_primitive(panel);
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(140, 40))?;
+            // Each pair refracts red only after its circles fuse.
+            // Their upper arcs and the two pairs remain separate.
+            for x in [33, 105] {
+                assert_pixel(&image, x, 19, expected);
+                assert_pixel(&image, x, 8, BLACK);
+            }
+            assert_pixel(&image, 66, 19, BLACK);
+        }
+
+        let mut scene = Scene::default();
+        panel.shape_count = 1;
+        panel.refraction.displacement = 0.;
+        panel.highlight = 1.;
+        panel.light_angle = 0.;
+        scene.insert_primitive(panel);
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(68, 40))?;
+        let right = image.get_pixel(31, 19)[0];
+        let left = image.get_pixel(8, 19)[0];
+        let top = image.get_pixel(19, 8)[0];
+        assert!(right > 200 && right > left && left > top && top < 30);
+        assert_pixel(&image, 33, 19, BLACK);
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn liquid_glass_filters_the_interior_at_reduced_resolution_only() -> anyhow::Result<()> {
+        let (context, format) = WgpuContext::new_headless()?;
+        for use_texture in [context.uses_texture_instance_data(), true] {
+            let mut renderer = WgpuHeadlessRenderer::from_context(
+                context.clone(),
+                format,
+                wgpu::CompositeAlphaMode::Opaque,
+                use_texture,
+            );
+            for (side, radius, scale) in [(256, 4., 2), (512, 8., 4), (128, 4., 1)] {
+                let mut scene = Scene::default();
+                let mid = side / 2;
+                // Alternating pixels remain distinct with the native kernel's
+                // even offsets, but blend to gray on the reduced grid.
+                for x in (mid - 16..mid + 16).step_by(2) {
+                    scene.insert_primitive(solid_quad(
+                        x as f32,
+                        0.,
+                        1.,
+                        side as f32,
+                        gpui::white(),
+                    ));
+                }
+                let mut glass = liquid_panel(side as f32);
+                glass.refraction.blur_radius = radius;
+                scene.insert_primitive(glass);
+                if scale == 2 {
+                    // Force a bounded snapshot before another panel.
+                    scene.insert_primitive(glass_panel(0.));
+                }
+                scene.finish();
+                let image = renderer.render_scene_to_image(&scene, device_size(side, side))?;
+                let mid = mid as u32;
+                if scale == 1 {
+                    assert_pixel(&image, mid, mid, [255; 4]);
+                    assert!(renderer.core.backdrop_blur.iter().all(Option::is_none));
+                } else {
+                    let targets: Vec<_> = renderer
+                        .core
+                        .backdrop_blur
+                        .iter()
+                        .flatten()
+                        .map(|target| target.view.texture().width())
+                        .collect();
+                    assert_eq!(targets, [side as u32 / scale]);
+                    assert_pixel(&image, mid, mid, [128, 128, 128, 255]);
+                    assert_pixel(&image, mid + 1, mid, [128, 128, 128, 255]);
+                    assert_pixel(&image, mid, 0, [255; 4]);
+                    assert_pixel(&image, mid + 1, 0, BLACK);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -3469,6 +3711,47 @@ mod tests {
     }
 
     #[test]
+    fn backdrop_pipelines_translate_to_webgl2() -> anyhow::Result<()> {
+        use naga::{ShaderStage, back::glsl};
+        let module = naga::front::wgsl::parse_str(WEBGL_SHADERS)?;
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)?;
+        let options = glsl::Options {
+            version: glsl::Version::Embedded {
+                version: 300,
+                is_webgl: true,
+            },
+            ..Default::default()
+        };
+        for name in ["blit", "backdrop", "backdrop_blur"] {
+            for (prefix, shader_stage) in
+                [("vs", ShaderStage::Vertex), ("fs", ShaderStage::Fragment)]
+            {
+                let pipeline = glsl::PipelineOptions {
+                    shader_stage,
+                    entry_point: format!("{prefix}_{name}"),
+                    multiview: None,
+                };
+                let mut output = String::new();
+                glsl::Writer::new(
+                    &mut output,
+                    &module,
+                    &info,
+                    &options,
+                    &pipeline,
+                    Default::default(),
+                )?
+                .write()?;
+                assert!(output.starts_with("#version 300 es"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn storage_buffer_shader_is_valid_wgsl() {
         validate_wgsl(STORAGE_BUFFER_SHADERS, naga::valid::Capabilities::empty());
     }
@@ -3499,7 +3782,8 @@ mod tests {
 
     #[test]
     fn webgl_record_sizes_match_shader_word_strides() {
-        assert_eq!(std::mem::size_of::<gpui::Backdrop>(), 18 * 4);
+        assert_eq!(std::mem::size_of::<gpui::GlassShape<ScaledPixels>>(), 8 * 4);
+        assert_eq!(std::mem::size_of::<gpui::Backdrop>(), 54 * 4);
         assert_eq!(std::mem::size_of::<Quad>(), 40 * 4);
         assert_eq!(std::mem::size_of::<Shadow>(), 28 * 4);
         assert_eq!(std::mem::size_of::<PathTile>(), 14 * 4);

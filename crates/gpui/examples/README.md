@@ -7,8 +7,9 @@ cargo run -p gpui --example hello_world
 ```
 
 To see live backdrop refraction, run `cargo run -p gpui --example refraction`
-and click the panel. The bars behind the panel keep moving when the effect
-is off. The panel's label stays sharp because it paints after the lens.
+and click the middle panel. The two outer lenses spring toward it, forming
+a single curved outline. Click again to separate them. The label stays sharp
+because it paints after the glass.
 On a Mac without the offline Metal compiler, add
 `--features gpui_platform/runtime_shaders`.
 

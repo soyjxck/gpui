@@ -136,18 +136,25 @@ fn read_transformation(cursor: ptr<function, InstanceCursor>) -> TransformationM
 }
 
 fn load_backdrop(instance_id: u32) -> Backdrop {
-    var cursor = instance_cursor(instance_id * 18u);
-    return Backdrop(
-        read_word(&cursor),
-        read_f32(&cursor),
-        read_bounds(&cursor),
-        read_bounds(&cursor),
-        read_corners(&cursor),
-        read_f32(&cursor),
-        read_f32(&cursor),
-        read_f32(&cursor),
-        read_f32(&cursor),
-    );
+    var cursor = instance_cursor(instance_id * 54u);
+    var glass: Backdrop;
+    glass.order = read_word(&cursor);
+    glass.opacity = read_f32(&cursor);
+    glass.bounds = read_bounds(&cursor);
+    glass.content_mask = read_bounds(&cursor);
+    glass.corner_radii = read_corners(&cursor);
+    glass.displacement = read_f32(&cursor);
+    glass.blur_radius = read_f32(&cursor);
+    glass.rim_width = read_f32(&cursor);
+    glass.dispersion = read_f32(&cursor);
+    glass.shape_count = read_word(&cursor);
+    glass.blend_radius = read_f32(&cursor);
+    glass.highlight = read_f32(&cursor);
+    glass.light_angle = read_f32(&cursor);
+    for (var i = 0u; i < min(glass.shape_count, 4u); i++) {
+        glass.shapes[i] = GlassShape(read_bounds(&cursor), read_corners(&cursor));
+    }
+    return glass;
 }
 
 fn load_quad(instance_id: u32) -> Quad {

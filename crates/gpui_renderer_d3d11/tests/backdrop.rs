@@ -2,10 +2,10 @@
 
 use anyhow::Result;
 use gpui::{
-    Backdrop, Bounds, ContentMask, Corners, DevicePixels, Hsla, Quad, Refraction, ScaledPixels,
-    Scene, WindowBackgroundAppearance, black, blue, point, red, size, white,
+    Backdrop, Bounds, ContentMask, Corners, DevicePixels, GlassShape, Hsla, Quad, Refraction,
+    ScaledPixels, Scene, WindowBackgroundAppearance, black, blue, point, red, size, white,
 };
-use gpui_renderer_d3d11::{D3D11Session, FontRenderingParams};
+use gpui_renderer_d3d11::{D3D11Renderer, D3D11Session, FontRenderingParams};
 use windows::{
     Win32::{
         Foundation::HWND,
@@ -23,9 +23,7 @@ impl Drop for HiddenWindow {
     }
 }
 
-#[test]
-#[ignore = "requires a Windows desktop and a D3D11 adapter"]
-fn live_backdrops_sample_the_previous_draw_before_foreground_quads() -> Result<()> {
+fn test_renderer() -> Result<(HiddenWindow, D3D11Renderer)> {
     // SAFETY: STATIC is a built-in class. No application pointers or callbacks
     // are passed. The window stays hidden for the entire readback test.
     let window = HiddenWindow(unsafe {
@@ -45,7 +43,7 @@ fn live_backdrops_sample_the_previous_draw_before_foreground_quads() -> Result<(
         )?
     });
     let session = D3D11Session::new(true)?;
-    let mut renderer = session.create_renderer(
+    let renderer = session.create_renderer(
         window.0,
         FontRenderingParams {
             gamma_ratios: [0.; 4],
@@ -54,13 +52,20 @@ fn live_backdrops_sample_the_previous_draw_before_foreground_quads() -> Result<(
             is_bgr: false,
         },
     )?;
-    let rect = |x, y, w, h| {
-        Bounds::new(
-            point(ScaledPixels(x), ScaledPixels(y)),
-            size(ScaledPixels(w), ScaledPixels(h)),
-        )
-    };
+    Ok((window, renderer))
+}
 
+fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<ScaledPixels> {
+    Bounds::new(
+        point(ScaledPixels(x), ScaledPixels(y)),
+        size(ScaledPixels(w), ScaledPixels(h)),
+    )
+}
+
+#[test]
+#[ignore = "requires a Windows desktop and a D3D11 adapter"]
+fn live_backdrops_sample_the_previous_draw_before_foreground_quads() -> Result<()> {
+    let (_window, mut renderer) = test_renderer()?;
     // Change the source on the same target, then move it beyond the old
     // viewport to exercise the lifetime of the snapshot across a resize.
     for (shift, color, expected) in [
@@ -92,6 +97,7 @@ fn live_backdrops_sample_the_previous_draw_before_foreground_quads() -> Result<(
                 rim_width: 10.,
                 dispersion: 0.,
             },
+            ..Default::default()
         };
         let stripe = rect(x + 22., 0., 6., 48.);
         let mut scene = Scene::default();
@@ -138,6 +144,98 @@ fn live_backdrops_sample_the_previous_draw_before_foreground_quads() -> Result<(
         let pixel = image.get_pixel(shift as u32 + 17, 16).0;
         for (actual, expected) in pixel.into_iter().zip([32, 64, 32, 255]) {
             assert!(actual.abs_diff(expected) <= 1, "blurred lens: {pixel:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Windows desktop and a D3D11 adapter"]
+fn liquid_shapes_bridge_the_gap_and_reflect_directional_light() -> Result<()> {
+    let (_window, mut renderer) = test_renderer()?;
+    renderer.resize(size(DevicePixels(64), DevicePixels(48)));
+    let screen = rect(0., 0., 64., 48.);
+    let mask = ContentMask { bounds: screen };
+    let shape = |x| GlassShape {
+        bounds: rect(x, 8., 22., 32.),
+        corner_radii: Corners::all(ScaledPixels(6.)),
+    };
+    for blend_radius in [0., 16.] {
+        let mut scene = Scene::default();
+        scene.insert_primitive(Quad {
+            bounds: screen,
+            content_mask: mask,
+            background: black().into(),
+            ..Default::default()
+        });
+        scene.insert_primitive(Backdrop {
+            content_mask: mask,
+            shape_count: 2,
+            shapes: [
+                shape(8.),
+                shape(34.),
+                Default::default(),
+                Default::default(),
+            ],
+            blend_radius,
+            highlight: 1.,
+            light_angle: 0.,
+            ..Default::default()
+        });
+        scene.finish();
+
+        let image = renderer.render_to_image(&scene, WindowBackgroundAppearance::Opaque)?;
+        let brightness = |x, y| image.get_pixel(x, y).0[0];
+        assert_eq!(brightness(31, 24) > 20, blend_radius > 0., "liquid bridge");
+        assert!(brightness(55, 24) > brightness(8, 24), "light faces right");
+        assert_eq!(brightness(8, 8), 0, "rounded corner");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Windows desktop and a D3D11 adapter"]
+fn reduced_blur_filters_stripes_but_preserves_the_full_resolution_rim() -> Result<()> {
+    let (_window, mut renderer) = test_renderer()?;
+    renderer.resize(size(DevicePixels(640), DevicePixels(577)));
+    let screen = rect(0., 0., 640., 577.);
+    let mask = ContentMask { bounds: screen };
+    for (extent, scale) in [(256., 2), (512., 4), (256., 2)] {
+        let mut scene = Scene::default();
+        // A full-resolution nine-tap blur of radius eight would land on
+        // identical stripes. The reduced grid averages adjacent columns.
+        for x in (1..640).step_by(2) {
+            scene.insert_primitive(Quad {
+                bounds: rect(x as f32, 0., 1., 577.),
+                content_mask: mask,
+                background: black().into(),
+                ..Default::default()
+            });
+        }
+        let mut panel = Backdrop {
+            content_mask: mask,
+            shape_count: 1,
+            refraction: Refraction {
+                displacement: 0.,
+                blur_radius: 8.,
+                rim_width: 20.,
+                dispersion: 0.,
+            },
+            ..Default::default()
+        };
+        panel.shapes[0].bounds = rect(64., 24., extent, extent);
+        scene.insert_primitive(panel);
+        scene.finish();
+        assert_eq!(scene.backdrops[0].blur_scale(), scale);
+
+        let image = renderer.render_to_image(&scene, WindowBackgroundAppearance::Opaque)?;
+        let brightness = |x| image.get_pixel(x, 100).0[0];
+        assert!(brightness(64) > 250 && brightness(65) < 5, "sharp rim");
+        for x in [128, 129] {
+            assert!(
+                brightness(x).abs_diff(128) <= 2,
+                "interior at scale {scale}"
+            );
         }
     }
     Ok(())

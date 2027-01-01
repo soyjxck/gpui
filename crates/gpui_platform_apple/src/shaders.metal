@@ -67,48 +67,114 @@ vertex float4 backdrop_vertex(
   return to_device_position_impl(clipped.position, viewport_size);
 }
 
-fragment float4 backdrop_fragment(
-    float4 position [[position]],
-    constant Backdrop &panel [[buffer(BackdropInputIndex_Backdrop)]],
-    texture2d<float> scene [[texture(0)]]) {
-  constexpr sampler linear_clamp(coord::pixel, address::clamp_to_edge, filter::linear);
-  float2 p = position.xy;
-  float2 half_size = 0.5 * float2(panel.bounds.size.width, panel.bounds.size.height);
-  float2 local = p - float2(panel.bounds.origin.x, panel.bounds.origin.y) - half_size;
-  float radius = pick_corner_radius(local, panel.corner_radii);
-  float2 q = abs(local) - half_size + radius;
-  float sd = quad_sdf_impl(q, radius);
-  float coverage = saturate(0.5 - sd) * panel.opacity;
+// Liquid bevel, smooth union and rim lighting adapted from rust-glass 0.5.1,
+// src/gpu/glass.wgsl. Copyright (c) 2026 Mohammad Amara. See LICENSE-rust-glass.
+struct GlassField {
+  float distance;
+  float2 normal;
+};
 
-  // The rounded rectangle's gradient points out along each flat edge
-  // and turns continuously around the arcs.
+GlassField glass_shape(float2 p, Bounds_ScaledPixels bounds, Corners_ScaledPixels corners) {
+  float2 half_size = 0.5 * float2(bounds.size.width, bounds.size.height);
+  float2 local = p - float2(bounds.origin.x, bounds.origin.y) - half_size;
+  float radius = pick_corner_radius(local, corners);
+  float2 q = abs(local) - half_size + radius;
   float2 outside = max(q, 0.0);
   float2 axis = q.x > q.y ? float2(1, 0) : float2(0, 1);
   float2 normal = sign(local) * (any(outside > 0.0) ? normalize(outside) : axis);
+  return {quad_sdf_impl(q, radius), normal};
+}
+
+GlassField glass_field(float2 p, constant Backdrop &panel) {
+  if (panel.shape_count == 0) {
+    return glass_shape(p, panel.bounds, panel.corner_radii);
+  }
+  GlassField f = glass_shape(p, panel.shapes[0].bounds, panel.shapes[0].corner_radii);
+  for (uint i = 1; i < panel.shape_count; ++i) {
+    GlassField b = glass_shape(p, panel.shapes[i].bounds, panel.shapes[i].corner_radii);
+    // Opposing faces form a bridge. Parallel outlines keep their silhouette.
+    float k = max(0.001, panel.blend_radius * saturate(0.5 - 0.5 * dot(f.normal, b.normal)));
+    float t = saturate(0.5 + 0.5 * (b.distance - f.distance) / k);
+    f.normal = mix(b.normal, f.normal, t);
+    f.distance = mix(b.distance, f.distance, t) - k * t * (1.0 - t);
+  }
+  f.normal /= max(length(f.normal), 0.0001);
+  return f;
+}
+
+constexpr sampler glass_sampler(coord::pixel, address::clamp_to_edge, filter::linear);
+
+// Filter only the region copied into the snapshot. Clamping every tap keeps
+// partial cells at the edge from reading stale data from another lens.
+kernel void backdrop_blur(constant BlurParams &params [[buffer(0)]],
+                          texture2d<float> scene [[texture(0)]],
+                          texture2d<float, access::write> output [[texture(1)]],
+                          uint2 index [[thread_position_in_grid]]) {
+  uint2 start(params.left, params.top);
+  uint2 end(params.right, params.bottom);
+  uint2 cell = start / params.scale + index;
+  if (any(cell * params.scale >= end)) return;
+  float2 p = (float2(cell) + 0.5) * float(params.scale);
+  float4 sum = 0;
+  for (int y = -1; y <= 1; ++y) {
+    for (int x = -1; x <= 1; ++x) {
+      float2 tap = p + params.radius * float2(x, y);
+      tap = clamp(tap, float2(start) + 0.5, float2(end) - 0.5);
+      float weight = (x == 0 ? 0.5 : 0.25) * (y == 0 ? 0.5 : 0.25);
+      sum += weight * scene.sample(glass_sampler, tap, level(0));
+    }
+  }
+  output.write(sum, cell);
+}
+
+fragment float4 backdrop_fragment(
+    float4 position [[position]],
+    constant Backdrop &panel [[buffer(BackdropInputIndex_Backdrop)]],
+    constant uint &scale [[buffer(BackdropInputIndex_BlurScale)]],
+    texture2d<float> scene [[texture(0)]],
+    texture2d<float> blurred [[texture(1)]]) {
+  float2 p = position.xy;
+  GlassField field = glass_field(p, panel);
+  float coverage = saturate(0.5 - field.distance) * panel.opacity;
+  if (coverage <= 0.0) discard_fragment();
+
   Refraction lens = panel.refraction;
-  float bend = 1.0 - smoothstep(0.0, lens.rim_width, -sd);
-  float2 offset = -normal * lens.displacement * bend;
+  float depth = max(0.0, -field.distance);
+  float interior = smoothstep(0.0, lens.rim_width, depth);
+  bool liquid = panel.shape_count > 0;
+  float u = saturate(1.0 - depth / lens.rim_width);
+  float bend = liquid ? 1.0 - sqrt(max(0.0, 1.0 - u * u)) : 1.0 - interior;
+  float2 offset = -field.normal * lens.displacement * bend;
   float2 uv = p + offset;
-  float4 color = scene.sample(linear_clamp, uv);
+  float4 color = scene.sample(glass_sampler, uv);
   if (lens.dispersion > 0.0 && bend > 0.0) {
     float2 spread = offset * lens.dispersion;
-    color.r = scene.sample(linear_clamp, uv + spread).r;
-    color.b = scene.sample(linear_clamp, uv - spread).b;
+    color.r = scene.sample(glass_sampler, uv + spread).r;
+    color.b = scene.sample(glass_sampler, uv - spread).b;
   }
-  if (lens.blur_radius > 0.0) {
-    float2 x = float2(lens.blur_radius, 0);
+  if (scale > 1) {
+    color = mix(color, blurred.sample(glass_sampler, uv / float(scale)), interior);
+  } else if (lens.blur_radius > 0.0) {
+    float2 x = float2(lens.blur_radius * (liquid ? mix(0.45, 1.0, interior) : 1.0), 0);
     float2 y = x.yx;
     color *= 0.25;
-    color += 0.125 * (scene.sample(linear_clamp, uv + x) +
-                      scene.sample(linear_clamp, uv - x) +
-                      scene.sample(linear_clamp, uv + y) +
-                      scene.sample(linear_clamp, uv - y));
-    color += 0.0625 * (scene.sample(linear_clamp, uv + x + y) +
-                       scene.sample(linear_clamp, uv + x - y) +
-                       scene.sample(linear_clamp, uv - x + y) +
-                       scene.sample(linear_clamp, uv - x - y));
+    color += 0.125 * (scene.sample(glass_sampler, uv + x) +
+                      scene.sample(glass_sampler, uv - x) +
+                      scene.sample(glass_sampler, uv + y) +
+                      scene.sample(glass_sampler, uv - y));
+    color += 0.0625 * (scene.sample(glass_sampler, uv + x + y) +
+                       scene.sample(glass_sampler, uv + x - y) +
+                       scene.sample(glass_sampler, uv - x + y) +
+                       scene.sample(glass_sampler, uv - x - y));
   }
   color.rgb = min(color.rgb, color.a);
+  if (liquid && panel.highlight > 0.0) {
+    float light = dot(field.normal, float2(cos(panel.light_angle), sin(panel.light_angle)));
+    float facing = abs(light * light * light) * (light > 0.0 ? 1.0 : 0.55);
+    float rim = 0.8 * exp(-depth * depth / 1.5) + 0.2 * exp(-depth / 3.0);
+    float shine = panel.highlight * (0.09 + 0.91 * facing) * rim;
+    color.rgb = mix(color.rgb, float3(color.a), saturate(shine));
+  }
   return mix(scene.read(uint2(p)), color, coverage);
 }
 
