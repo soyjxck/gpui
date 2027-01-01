@@ -35,10 +35,15 @@ impl NativeSession {
 
     pub(crate) fn requested() -> Option<Self> {
         let value = std::env::var("GPUI_WINDOWS_RENDERER").ok()?;
-        let backend = match value.as_str() {
+        Self::from_preference(&value)
+    }
+
+    fn from_preference(value: &str) -> Option<Self> {
+        let backend = match value {
             "d3d11" => return None,
             "vulkan" => wgpu::Backend::Vulkan,
             "dx12" => wgpu::Backend::Dx12,
+            "gl" | "opengl" => wgpu::Backend::Gl,
             _ => {
                 log::warn!("Unknown GPUI_WINDOWS_RENDERER={value:?}; using D3D11");
                 return None;
@@ -96,6 +101,11 @@ impl NativeSession {
                 context.check_compatible_with_surface(&surface)?;
                 context
             }
+            // A requested WGL driver can be a software implementation such
+            // as Mesa LLVMpipe. Keep Vulkan and DX12 hardware-only.
+            None if self.backend == wgpu::Backend::Gl => {
+                shared.insert(WgpuContext::new(instance, &surface, &config, None)?)
+            }
             None => shared.insert(WgpuContext::new_rejecting_software(
                 instance, &surface, &config, None,
             )?),
@@ -107,7 +117,7 @@ impl NativeSession {
             info.backend
         );
         ensure!(
-            context.supports_dual_source_blending(),
+            self.backend == wgpu::Backend::Gl || context.supports_dual_source_blending(),
             "adapter lacks dual-source text blending"
         );
         let atlas = match previous {
@@ -208,8 +218,28 @@ impl NativeWindow {
 
     pub(crate) fn specs(&self) -> Option<GpuSpecs> {
         let mut specs = self.renderer.gpu_specs()?;
-        let api = format!("{:?}", self.session.backend).to_lowercase();
+        let api = self.session.backend.to_str();
         specs.driver_name = format!("{api}: {}", specs.driver_name);
         Some(specs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NativeSession, wgpu::Backend};
+
+    #[test]
+    fn native_renderer_selection_accepts_both_opengl_names() {
+        for (value, expected) in [
+            ("gl", Some(Backend::Gl)),
+            ("opengl", Some(Backend::Gl)),
+            ("dx12", Some(Backend::Dx12)),
+            ("vulkan", Some(Backend::Vulkan)),
+            ("d3d11", None),
+            ("unknown", None),
+        ] {
+            let selected = NativeSession::from_preference(value);
+            assert_eq!(selected.map(|session| session.backend), expected, "{value}");
+        }
     }
 }

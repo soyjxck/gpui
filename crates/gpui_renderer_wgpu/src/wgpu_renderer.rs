@@ -529,7 +529,7 @@ impl WgpuRenderer {
         )
     }
 
-    /// Attach a Win32 surface to a hardware context. The first surface was
+    /// Attach a Win32 surface to a wgpu context. The first surface was
     /// configured during adapter selection; later windows share the device.
     #[cfg(target_os = "windows")]
     pub fn from_win32_surface(
@@ -547,6 +547,8 @@ impl WgpuRenderer {
         let oom = context
             .device
             .push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        // wgpu reports GLSL compile and program link failures as internal errors.
+        let internal = context.device.push_error_scope(wgpu::ErrorFilter::Internal);
         let renderer = Self::new_internal(
             None,
             context,
@@ -556,8 +558,16 @@ impl WgpuRenderer {
             None,
             atlas,
         );
+        if let Ok(renderer) = &renderer
+            && let Some(core) = renderer.core()
+        {
+            core.resources
+                .prepare_win32_pipelines(core.adapter_info.backend);
+        }
+        let driver_error = gpui::block_on(internal.pop());
         let memory_error = gpui::block_on(oom.pop());
-        if let Some(error) = gpui::block_on(validation.pop()).or(memory_error) {
+        let validation_error = gpui::block_on(validation.pop());
+        if let Some(error) = driver_error.or(memory_error).or(validation_error) {
             anyhow::bail!("creating Win32 renderer: {error}");
         }
         renderer
@@ -950,6 +960,33 @@ impl WgpuRendererCore {
 }
 
 impl WgpuResources {
+    // GL drivers compile GLSL only when the pipeline is created. Populate the
+    // cache while the Win32 platform can still retry on a fresh D3D11 window.
+    #[cfg(any(
+        target_os = "windows",
+        all(test, any(target_os = "linux", target_os = "macos"))
+    ))]
+    fn prepare_win32_pipelines(&self, backend: wgpu::Backend) {
+        if backend != wgpu::Backend::Gl {
+            return;
+        }
+        for kind in [
+            Pipeline::Quads,
+            Pipeline::OpaqueQuads,
+            Pipeline::Backdrops,
+            Pipeline::BackdropBlur,
+            Pipeline::Blit,
+            Pipeline::Shadows,
+            Pipeline::PathTiles,
+            Pipeline::Underlines,
+            Pipeline::MonoSprites,
+            Pipeline::SubpixelSprites,
+            Pipeline::PolySprites,
+        ] {
+            self.pipeline(kind);
+        }
+    }
+
     fn pipeline(&self, kind: Pipeline) -> &wgpu::RenderPipeline {
         let kind = if kind == Pipeline::SubpixelSprites
             && self.pipelines.subpixel_shader_source.is_none()
@@ -3425,26 +3462,20 @@ mod tests {
                 wgpu::CompositeAlphaMode::Opaque,
                 use_texture,
             );
-            // Validate all pipeline/layout pairs, including those that
-            // wouldn't be initialized by the other headless tests.
-            for kind in [
-                Pipeline::Quads,
-                Pipeline::OpaqueQuads,
-                Pipeline::Backdrops,
-                Pipeline::BackdropBlur,
-                Pipeline::Blit,
-                Pipeline::Shadows,
-                Pipeline::PathTiles,
-                Pipeline::Underlines,
-                Pipeline::MonoSprites,
-                Pipeline::SubpixelSprites,
-                Pipeline::PolySprites,
-            ] {
-                let first = renderer.core.resources.pipeline(kind);
-                assert_eq!(first, renderer.core.resources.pipeline(kind));
+            let resources = &renderer.core.resources;
+            let cache = &resources.pipelines.cache;
+            resources.prepare_win32_pipelines(wgpu::Backend::Dx12);
+            resources.prepare_win32_pipelines(wgpu::Backend::Vulkan);
+            assert!(cache.iter().all(|slot| slot.get().is_none()));
+            resources.prepare_win32_pipelines(wgpu::Backend::Gl);
+            for (index, slot) in cache.iter().enumerate() {
+                let needed = index != Pipeline::SubpixelSprites as usize
+                    || resources.pipelines.subpixel_shader_source.is_some();
+                assert_eq!(slot.get().is_some(), needed, "pipeline {index}");
             }
+            let first = cache[Pipeline::Quads as usize].get().unwrap().clone();
+            assert_eq!(&first, resources.pipeline(Pipeline::Quads));
             renderer.check_gpu_errors()?;
-            let first = renderer.core.resources.pipeline(Pipeline::Quads).clone();
             renderer
                 .core
                 .rebuild_pipelines(format, wgpu::CompositeAlphaMode::PreMultiplied);
@@ -3927,42 +3958,62 @@ mod tests {
     }
 
     #[test]
-    fn backdrop_and_quad_pipelines_translate_to_webgl2() -> anyhow::Result<()> {
-        use naga::{ShaderStage, back::glsl};
-        let module = naga::front::wgsl::parse_str(WEBGL_SHADERS)?;
-        let info = naga::valid::Validator::new(
-            naga::valid::ValidationFlags::all(),
+    fn pipelines_translate_to_webgl2() -> anyhow::Result<()> {
+        check_glsl(
+            WEBGL_SHADERS,
             naga::valid::Capabilities::empty(),
-        )
-        .validate(&module)?;
-        let options = glsl::Options {
-            version: glsl::Version::Embedded {
+            naga::back::glsl::Version::Embedded {
                 version: 300,
                 is_webgl: true,
             },
+        )
+    }
+
+    #[test]
+    fn pipelines_translate_to_desktop_gl() -> anyhow::Result<()> {
+        use naga::{back::glsl::Version, valid::Capabilities};
+        for (version, plain, subpixel) in [
+            (330, WEBGL_SHADERS, SUBPIXEL_WEBGL_SHADERS),
+            (430, STORAGE_BUFFER_SHADERS, SUBPIXEL_STORAGE_BUFFER_SHADERS),
+        ] {
+            let version = Version::Desktop(version);
+            check_glsl(plain, Capabilities::empty(), version)?;
+            check_glsl(subpixel, Capabilities::DUAL_SOURCE_BLENDING, version)?;
+        }
+        Ok(())
+    }
+
+    fn check_glsl(
+        source: &str,
+        caps: naga::valid::Capabilities,
+        version: naga::back::glsl::Version,
+    ) -> anyhow::Result<()> {
+        use naga::back::glsl;
+        let module = naga::front::wgsl::parse_str(source)?;
+        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
+            .validate(&module)?;
+        let options = glsl::Options {
+            version,
             ..Default::default()
         };
-        for name in ["blit", "backdrop", "backdrop_blur", "quad", "opaque_quad"] {
-            for (prefix, shader_stage) in
-                [("vs", ShaderStage::Vertex), ("fs", ShaderStage::Fragment)]
-            {
-                let pipeline = glsl::PipelineOptions {
-                    shader_stage,
-                    entry_point: format!("{prefix}_{name}"),
-                    multiview: None,
-                };
-                let mut output = String::new();
-                glsl::Writer::new(
-                    &mut output,
-                    &module,
-                    &info,
-                    &options,
-                    &pipeline,
-                    Default::default(),
-                )?
-                .write()?;
-                assert!(output.starts_with("#version 300 es"));
-            }
+        for entry in &module.entry_points {
+            let pipeline = glsl::PipelineOptions {
+                shader_stage: entry.stage,
+                entry_point: entry.name.clone(),
+                multiview: None,
+            };
+            let mut output = String::new();
+            glsl::Writer::new(
+                &mut output,
+                &module,
+                &info,
+                &options,
+                &pipeline,
+                Default::default(),
+            )?
+            .write()
+            .with_context(|| format!("{} on {version:?}", entry.name))?;
+            assert!(output.starts_with(&format!("#version {version}")));
         }
         Ok(())
     }

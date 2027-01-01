@@ -187,7 +187,7 @@ def run(args, api):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("apis", nargs="+", choices=["d3d11", "vulkan", "dx12"])
+    parser.add_argument("apis", nargs="+", choices=["d3d11", "vulkan", "dx12", "gl"])
     parser.add_argument("--exe", default="target/release/examples/window_frames.exe")
     parser.add_argument("--frames", type=int, default=300)
     parser.add_argument("--repeat", type=int, default=1)

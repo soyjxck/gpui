@@ -87,6 +87,17 @@ pub(crate) enum GraphicsRenderer {
 }
 
 impl GraphicsRenderer {
+    pub(crate) fn supports_subpixel_rendering(&self) -> bool {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(_) => true,
+            #[cfg(feature = "windows-wgpu")]
+            Self::Native(ref window) => window.renderer.supports_dual_source_blending(),
+            #[cfg(test)]
+            Self::Unrendered => true,
+        }
+    }
+
     #[cfg(feature = "windows-wgpu")]
     pub(crate) fn native_device_lost(&self) -> bool {
         matches!(self, Self::Native(window) if window.renderer.device_lost())
