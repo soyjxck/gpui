@@ -1444,6 +1444,18 @@ enum InputModality {
     Touch,
 }
 
+/// Glyph paint inputs shared by adjacent glyphs in a single font and
+/// decoration run. Do not retain across window callbacks or frames.
+pub(crate) struct GlyphPaint {
+    font_id: FontId,
+    font_size: Pixels,
+    scale_factor: f32,
+    subpixel_rendering: bool,
+    dilation: u8,
+    color: Hsla,
+    content_mask: ContentMask<ScaledPixels>,
+}
+
 const MAX_GLYPH_CACHE_ENTRIES: usize = 16_384;
 
 #[derive(Clone, Copy)]
@@ -5741,10 +5753,43 @@ impl Window {
         font_size: Pixels,
         color: Hsla,
     ) -> Result<()> {
-        self.invalidator.debug_assert_paint();
+        let paint = self.glyph_paint(font_id, font_size, color);
+        self.paint_prepared_glyph(origin, glyph_id, &paint)
+    }
 
-        let element_opacity = self.element_opacity();
-        let scale_factor = self.scale_factor();
+    pub(crate) fn glyph_paint(
+        &self,
+        font_id: FontId,
+        font_size: Pixels,
+        color: Hsla,
+    ) -> GlyphPaint {
+        self.invalidator.debug_assert_paint();
+        GlyphPaint {
+            font_id,
+            font_size,
+            scale_factor: self.scale_factor(),
+            subpixel_rendering: self.should_use_subpixel_rendering(font_id, font_size),
+            dilation: self.text_system().glyph_dilation_for_color(color),
+            color: color.opacity(self.element_opacity()),
+            content_mask: self.snapped_content_mask(),
+        }
+    }
+
+    pub(crate) fn paint_prepared_glyph(
+        &mut self,
+        origin: Point<Pixels>,
+        glyph_id: GlyphId,
+        paint: &GlyphPaint,
+    ) -> Result<()> {
+        let GlyphPaint {
+            font_id,
+            font_size,
+            scale_factor,
+            subpixel_rendering,
+            dilation,
+            color,
+            content_mask,
+        } = *paint;
         let glyph_origin = origin.scale(scale_factor);
 
         let quantized_origin = Point::new(
@@ -5758,8 +5803,6 @@ impl Window {
             (quantized_origin.y.fract() * SUBPIXEL_VARIANTS_Y as f32) as u8,
         );
         let integer_origin = quantized_origin.map(|c| ScaledPixels(c.trunc()));
-        let subpixel_rendering = self.should_use_subpixel_rendering(font_id, font_size);
-        let dilation = self.text_system().glyph_dilation_for_color(color);
         let params = RenderGlyphParams {
             font_id,
             glyph_id,
@@ -5779,7 +5822,6 @@ impl Window {
                 origin: integer_origin + raster_bounds.origin.map(Into::into),
                 size: tile.bounds.size.map(Into::into),
             };
-            let content_mask = self.snapped_content_mask();
 
             if subpixel_rendering {
                 self.next_frame.scene.insert_primitive(SubpixelSprite {
@@ -5787,7 +5829,7 @@ impl Window {
                     pad: 0,
                     bounds,
                     content_mask,
-                    color: color.opacity(element_opacity),
+                    color,
                     tile,
                     transformation: TransformationMatrix::unit(),
                 });
@@ -5797,7 +5839,7 @@ impl Window {
                     animation: SpriteAnimationId::NONE,
                     bounds,
                     content_mask,
-                    color: color.opacity(element_opacity),
+                    color,
                     tile,
                     transformation: TransformationMatrix::unit(),
                 });
@@ -5808,7 +5850,7 @@ impl Window {
 
     fn should_use_subpixel_rendering(&self, font_id: FontId, font_size: Pixels) -> bool {
         // Checked first because it's cheap, while some platforms lock the window to read its
-        // background appearance, and this runs for every glyph.
+        // background appearance.
         if !self.platform_window.is_subpixel_rendering_supported() {
             return false;
         }

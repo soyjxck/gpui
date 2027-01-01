@@ -569,6 +569,10 @@ fn paint_line(
         for (run_ix, run) in layout.runs.iter().enumerate() {
             max_glyph_size = text_system.bounding_box(run.font_id, layout.font_size).size;
 
+            // Resolve the platform rendering mode, dilation and snapped
+            // mask once per visible run. Wrapping or changing decorations
+            // can invoke a custom underline callback with mutable window access.
+            let mut glyph_paint = None;
             for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
                 glyph_origin.x = anchor_x + (glyph.position.x - anchor_position);
                 if glyph_ix == 0 && run_ix == 0 {
@@ -577,6 +581,7 @@ fn paint_line(
 
                 if wraps.peek() == Some(&&WrapBoundary { run_ix, glyph_ix }) {
                     wraps.next();
+                    glyph_paint = None;
                     if let Some((underline_origin, underline_style, underline_range)) =
                         current_underline.as_mut()
                     {
@@ -633,6 +638,7 @@ fn paint_line(
                     None;
                 let mut finished_strikethrough: Option<(Point<Pixels>, StrikethroughStyle)> = None;
                 if glyph.index >= run_end {
+                    glyph_paint = None;
                     let mut style_run = decoration_runs.next();
 
                     // ignore style runs that apply to a partial glyph
@@ -737,12 +743,13 @@ fn paint_line(
                             layout.font_size,
                         )?;
                     } else {
-                        window.paint_glyph(
+                        let paint = glyph_paint.get_or_insert_with(|| {
+                            window.glyph_paint(run.font_id, layout.font_size, color)
+                        });
+                        window.paint_prepared_glyph(
                             glyph_origin + baseline_offset + vertical_offset,
-                            run.font_id,
                             glyph.id,
-                            layout.font_size,
-                            color,
+                            paint,
                         )?;
                     }
                 }
@@ -1004,6 +1011,79 @@ mod tests {
             text: SharedString::new(text),
             decoration_runs: SmallVec::from(decorations.to_vec()),
         }
+    }
+
+    #[test]
+    fn run_paint_matches_individual_glyphs_across_colors_and_masks() {
+        use crate::{TestDispatcher, text_system::font_resolution_tests::CountingTextSystem};
+        use std::sync::atomic::Ordering;
+
+        let platform = Arc::new(CountingTextSystem::new(1));
+        let mut cx =
+            TestAppContext::build_with_text_system(TestDispatcher::new(0), None, platform.clone());
+        test_underline_handler_at_scales(&mut cx, move |window, cx| {
+            let red = hsla(0., 1., 0.5, 0.75);
+            let blue = hsla(0.6, 1., 0.5, 1.);
+            let decorations = [red, blue].map(|color| DecorationRun {
+                len: 3,
+                color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            });
+            let line = underline_test_line("abcabc", &decorations, false, window);
+            let origin = point(px(40.25), px(10.25));
+            let height = px(48.);
+            let baseline = origin
+                + point(
+                    px(0.),
+                    (height - line.ascent - line.descent) / 2. + line.ascent,
+                );
+            let snapshot = |window: &Window| {
+                window
+                    .next_frame
+                    .scene
+                    .monochrome_sprites
+                    .iter()
+                    .map(|s| (s.bounds, s.content_mask, s.color, s.tile))
+                    .collect::<Vec<_>>()
+            };
+            // Show the whole line, clip the last glyph, then clip the entire blue run.
+            for (width, visible, colors) in [(48.5, 6, 2), (35.5, 5, 2), (19.5, 3, 1)] {
+                let mask = crate::ContentMask {
+                    bounds: Bounds::new(origin, size(px(width), height)),
+                };
+                window.with_content_mask(Some(mask), |window| {
+                    window.next_frame.scene.clear();
+                    let before = platform.dilation_calls.load(Ordering::SeqCst);
+                    line.paint(origin, height, TextAlign::Left, None, window, cx)
+                        .unwrap();
+                    assert_eq!(
+                        platform.dilation_calls.load(Ordering::SeqCst) - before,
+                        colors
+                    );
+                    let actual = snapshot(window);
+                    assert_eq!(actual.len(), visible);
+
+                    window.next_frame.scene.clear();
+                    window.paint_layer(|window| {
+                        let run = &line.runs[0];
+                        for glyph in run.glyphs.iter().take(visible) {
+                            window
+                                .paint_glyph(
+                                    baseline + glyph.position,
+                                    run.font_id,
+                                    glyph.id,
+                                    line.font_size,
+                                    if glyph.index < 3 { red } else { blue },
+                                )
+                                .unwrap();
+                        }
+                    });
+                    assert_eq!(actual, snapshot(window));
+                });
+            }
+        });
     }
 
     #[gpui::test]

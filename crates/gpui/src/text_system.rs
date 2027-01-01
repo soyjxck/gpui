@@ -1449,6 +1449,7 @@ pub(crate) mod font_resolution_tests {
         pub(crate) font_metrics_calls: AtomicUsize,
         pub(crate) raster_bounds_calls: AtomicUsize,
         pub(crate) rasterize_calls: AtomicUsize,
+        pub(crate) dilation_calls: AtomicUsize,
         returned_font_id: AtomicUsize,
     }
 
@@ -1459,6 +1460,7 @@ pub(crate) mod font_resolution_tests {
                 font_metrics_calls: AtomicUsize::new(0),
                 raster_bounds_calls: AtomicUsize::new(0),
                 rasterize_calls: AtomicUsize::new(0),
+                dilation_calls: AtomicUsize::new(0),
                 returned_font_id: AtomicUsize::new(initial_font_id),
             }
         }
@@ -1490,6 +1492,10 @@ pub(crate) mod font_resolution_tests {
         }
         fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
             NoopTextSystem::new().glyph_for_char(font_id, ch)
+        }
+        fn glyph_dilation_for_color(&self, _color: crate::Hsla) -> u8 {
+            self.dilation_calls.fetch_add(1, Ordering::SeqCst);
+            0
         }
         fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
             self.raster_bounds_calls.fetch_add(1, Ordering::SeqCst);

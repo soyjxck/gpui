@@ -182,7 +182,7 @@ impl Scene {
         for (run, index) in layer.splits {
             self.insert_layer_run(run);
             if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
-                self.insert_single_primitive(primitive.clone(), primitive.clipped_bounds());
+                self.insert_single_primitive(index, primitive.kind(), primitive.clipped_bounds());
             }
         }
         self.insert_layer_run(layer.run);
@@ -196,9 +196,7 @@ impl Scene {
             .primitive_bounds
             .insert(run.bounds, run.max_kind, run.max_shared_kind);
         for index in run.primitives.into_iter().flatten() {
-            if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
-                self.push_primitive(primitive.clone(), order);
-            }
+            self.push_primitive(index, order);
         }
     }
 
@@ -220,10 +218,12 @@ impl Scene {
         }
 
         let kind = primitive.kind();
+        let index = self.paint_operations.len();
+        self.paint_operations
+            .push(PaintOperation::Primitive(primitive));
         if let Some(&layer) = self.layer_stack.last()
             && let Some(layer) = self.layers.get_mut(layer)
         {
-            let index = self.paint_operations.len();
             // A native view erases earlier content and a backdrop samples it.
             // Close the run now, while we already have the bounds and kind,
             // instead of copying and remeasuring every primitive on pop.
@@ -240,15 +240,17 @@ impl Scene {
                 }
             }
         } else {
-            self.insert_single_primitive(primitive.clone(), clipped_bounds);
+            self.insert_single_primitive(index, kind, clipped_bounds);
         }
-        self.paint_operations
-            .push(PaintOperation::Primitive(primitive));
         true
     }
 
-    fn insert_single_primitive(&mut self, primitive: Primitive, bounds: Bounds<ScaledPixels>) {
-        let kind = primitive.kind();
+    fn insert_single_primitive(
+        &mut self,
+        index: usize,
+        kind: PrimitiveKind,
+        bounds: Bounds<ScaledPixels>,
+    ) {
         let order = if kind == PrimitiveKind::Backdrop {
             // A panel reads beyond its clipped output. Batching by output
             // overlap alone could miss earlier content or include later content.
@@ -257,37 +259,48 @@ impl Scene {
             self.primitive_bounds
                 .insert(bounds, kind, kind.max_shared_kind())
         };
-        self.push_primitive(primitive, order);
+        self.push_primitive(index, order);
     }
 
-    fn push_primitive(&mut self, primitive: Primitive, order: DrawOrder) {
+    // Read the recorded payload directly. Cloning the entire Primitive for each
+    // glyph otherwise copies a large enum before copying it into a typed batch.
+    fn push_primitive(&mut self, index: usize, order: DrawOrder) {
+        let PaintOperation::Primitive(primitive) = &self.paint_operations[index] else {
+            unreachable!("primitive ranges exclude layer boundaries")
+        };
         match primitive {
-            Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..shadow }),
-            Primitive::Quad(quad) => self.quads.push(Quad { order, ..quad }),
-            Primitive::Backdrop(backdrop) => self.backdrops.push(Backdrop { order, ..*backdrop }),
-            Primitive::Path(mut path) => {
+            Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..*shadow }),
+            Primitive::Quad(quad) => self.quads.push(Quad { order, ..*quad }),
+            Primitive::Backdrop(backdrop) => self.backdrops.push(Backdrop {
+                order,
+                ..**backdrop
+            }),
+            Primitive::Path(path) => {
+                let mut path = path.clone();
                 path.order = order;
                 self.paths.push(path);
             }
-            Primitive::Underline(underline) => {
-                self.underlines.push(Underline { order, ..underline })
-            }
+            Primitive::Underline(underline) => self.underlines.push(Underline {
+                order,
+                ..*underline
+            }),
             Primitive::MonochromeSprite(sprite) => self
                 .monochrome_sprites
-                .push(MonochromeSprite { order, ..sprite }),
+                .push(MonochromeSprite { order, ..*sprite }),
             Primitive::SubpixelSprite(sprite) => self
                 .subpixel_sprites
-                .push(SubpixelSprite { order, ..sprite }),
+                .push(SubpixelSprite { order, ..*sprite }),
             Primitive::PolychromeSprite(sprite) => self
                 .polychrome_sprites
-                .push(PolychromeSprite { order, ..sprite }),
-            Primitive::Surface(mut surface) => {
+                .push(PolychromeSprite { order, ..*sprite }),
+            Primitive::Surface(surface) => {
+                let mut surface = surface.clone();
                 surface.order = order;
                 self.surfaces.push(surface);
             }
             Primitive::NativeView(native_view) => self.native_views.push(PaintNativeView {
                 order,
-                ..native_view
+                ..*native_view
             }),
         }
     }

@@ -6,7 +6,7 @@ use crate::{
         round_to_device_pixel,
     },
 };
-use gpui_util::collections::{FxHashMap, FxHashSet};
+use gpui_util::collections::FxHashMap;
 use slotmap::{DefaultKey, KeyData, SecondaryMap};
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Range};
@@ -139,10 +139,6 @@ pub struct TaffyLayoutEngine {
     /// Keeps layout nodes alive from one frame to the next, so Taffy's layout cache can
     /// skip subtrees whose styles and children didn't change.
     cache: LayoutCache,
-    absolute_layout_bounds: FxHashMap<LayoutId, Bounds<Pixels>>,
-    /// Unrounded absolute border-box top-left per-node coordinate in device pixels.
-    absolute_outer_origins: FxHashMap<LayoutId, Point<f32>>,
-    computed_layouts: FxHashSet<LayoutId>,
     layout_bounds_scratch_space: Vec<LayoutId>,
 }
 
@@ -158,7 +154,18 @@ struct LayoutScope {
     nodes: SmallVec<[NodeId; 4]>,
 }
 
+/// Keep both values together so a child needs only one lookup of its parent.
+#[derive(Clone, Copy)]
+struct AbsoluteLayout {
+    bounds: Bounds<Pixels>,
+    /// Unrounded absolute border-box top-left in device pixels.
+    outer_origin: Point<f32>,
+}
+
 struct CachedNode {
+    /// Cleared when this node is requested in a new frame or its root is recomputed.
+    absolute_layout: Option<AbsoluteLayout>,
+    computed_as_root: bool,
     /// What the node's Taffy style was converted from, compared before converting again.
     style: LayoutStyle,
     /// The last frame the node was requested in.
@@ -194,9 +201,6 @@ impl TaffyLayoutEngine {
             taffy,
             contexts: SecondaryMap::new(),
             cache: LayoutCache::default(),
-            absolute_layout_bounds: FxHashMap::default(),
-            absolute_outer_origins: FxHashMap::default(),
-            computed_layouts: FxHashSet::default(),
             layout_bounds_scratch_space: Vec::new(),
         }
     }
@@ -207,9 +211,6 @@ impl TaffyLayoutEngine {
         self.taffy.clear();
         self.contexts.clear();
         self.cache = LayoutCache::default();
-        self.absolute_layout_bounds.clear();
-        self.absolute_outer_origins.clear();
-        self.computed_layouts.clear();
     }
 
     /// Clears the layout cache when the window's scale factor changes. Taffy stores styles
@@ -235,9 +236,6 @@ impl TaffyLayoutEngine {
     pub fn clear(&mut self) {
         self.cache
             .evict_unrequested(&mut self.taffy, &mut self.contexts);
-        self.absolute_layout_bounds.clear();
-        self.absolute_outer_origins.clear();
-        self.computed_layouts.clear();
     }
 
     pub fn request_layout(
@@ -348,6 +346,8 @@ impl TaffyLayoutEngine {
             } else {
                 let id = taffy.new_leaf(taffy_style).expect(EXPECT_MESSAGE);
                 let node = CachedNode {
+                    absolute_layout: None,
+                    computed_as_root: false,
                     style,
                     frame,
                     stretched: false,
@@ -363,7 +363,10 @@ impl TaffyLayoutEngine {
             id
         };
 
-        cache.nodes[node_key(id)].frame = frame;
+        let node = &mut cache.nodes[node_key(id)];
+        node.frame = frame;
+        node.absolute_layout = None;
+        node.computed_as_root = false;
         id
     }
 
@@ -481,12 +484,12 @@ impl TaffyLayoutEngine {
             self.taffy.remove_child(parent, id.0).expect(EXPECT_MESSAGE);
         }
 
-        if !self.computed_layouts.insert(id) {
+        let root = &mut self.cache.nodes[node_key(id.0)];
+        if std::mem::replace(&mut root.computed_as_root, true) {
             let stack = &mut self.layout_bounds_scratch_space;
             stack.push(id);
             while let Some(id) = stack.pop() {
-                self.absolute_layout_bounds.remove(&id);
-                self.absolute_outer_origins.remove(&id);
+                self.cache.nodes[node_key(id.0)].absolute_layout = None;
                 stack.extend(
                     self.taffy
                         .children(id.into())
@@ -637,7 +640,12 @@ impl TaffyLayoutEngine {
     // 1dp residual into descendants.
 
     pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
-        if let Some(layout) = self.absolute_layout_bounds.get(&id).cloned() {
+        self.absolute_layout(id, scale_factor).bounds
+    }
+
+    fn absolute_layout(&mut self, id: LayoutId, scale_factor: f32) -> AbsoluteLayout {
+        let key = node_key(id.0);
+        if let Some(layout) = self.cache.nodes[key].absolute_layout {
             return layout;
         }
 
@@ -648,18 +656,13 @@ impl TaffyLayoutEngine {
 
         let absolute_outer_origin = match parent {
             Some(parent_id) => {
-                let parent_id = LayoutId::from(parent_id);
-                self.layout_bounds(parent_id, scale_factor);
-                let parent_origin = *self
-                    .absolute_outer_origins
-                    .get(&parent_id)
-                    .expect("parent absolute outer origin should be cached");
+                let parent_origin = self
+                    .absolute_layout(LayoutId(parent_id), scale_factor)
+                    .outer_origin;
                 parent_origin + Point::from(layout_location)
             }
             None => Point::from(layout_location),
         };
-        self.absolute_outer_origins
-            .insert(id, absolute_outer_origin);
 
         let absolute_far = absolute_outer_origin + Point::from(Size::from(layout_size));
         let snapped_bounds = Bounds::from_corners(
@@ -667,9 +670,12 @@ impl TaffyLayoutEngine {
             absolute_far.map(round_half_toward_zero),
         );
 
-        let bounds = (snapped_bounds / scale_factor).map(Pixels);
-        self.absolute_layout_bounds.insert(id, bounds);
-        bounds
+        let layout = AbsoluteLayout {
+            bounds: (snapped_bounds / scale_factor).map(Pixels),
+            outer_origin: absolute_outer_origin,
+        };
+        self.cache.nodes[key].absolute_layout = Some(layout);
+        layout
     }
 }
 
@@ -1300,6 +1306,32 @@ mod tests {
             _: &mut App,
         ) {
         }
+    }
+
+    #[crate::test]
+    fn absolute_layout_follows_recomputed_roots_and_reused_nodes(cx: &mut TestAppContext) {
+        cx.add_empty_window().update(|window, cx| {
+            let mut engine = TaffyLayoutEngine::new();
+            let scale = window.scale_factor();
+            let mut style = Style::default();
+            style.size.width = crate::relative(1.).into();
+            style.size.height = px(20.).into();
+            for widths in [[100., 200.], [300., 120.]] {
+                let leaf = engine.request_layout(PathHash::EMPTY, &style, px(16.), scale, &[]);
+                let parent =
+                    engine.request_layout(PathHash::EMPTY, &style, px(16.), scale, &[leaf]);
+                let root =
+                    engine.request_layout(PathHash::EMPTY, &style, px(16.), scale, &[parent]);
+                for width in widths {
+                    engine.compute_layout(root, size(px(width), px(80.)).into(), window, cx);
+                    // Query the leaf first to populate the ancestors' absolute positions.
+                    for id in [leaf, root, parent, leaf] {
+                        assert_eq!(engine.layout_bounds(id, scale).size.width, px(width));
+                    }
+                }
+                engine.clear();
+            }
+        });
     }
 
     #[crate::test]
