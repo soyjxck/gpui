@@ -1,29 +1,21 @@
 use std::{
+    collections::BTreeSet,
     hash::{Hash, Hasher},
     iter, mem,
     ops::Range,
 };
 
 use crate::{
-    AbsoluteLength, App, Background, BackgroundTag, BorderStyle, Bounds, ContentMask, Corners,
-    CornersRefinement, CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font,
-    FontFallbacks, FontFeatures, FontStyle, FontWeight, GlassShape, GridLocation, Hsla, Length,
-    LiquidGlass, Pixels, Point, PointRefinement, Refraction, Rgba, SharedString, Size,
-    SizeRefinement, Styled, TextRun, Window, black, phi, point, px, quad, rems, size,
+    AbsoluteLength, Background, BorderStyle, Bounds, ContentMask, Corners, CornersRefinement,
+    CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font, FontFallbacks,
+    FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, LiquidGlass, Pixels, Point,
+    PointRefinement, Refraction, Rgba, SharedString, Size, SizeRefinement, StrikethroughStyle,
+    TextAlign, TextRun, UnderlineStyle, black, phi, point, px, rems, size,
 };
-use gpui_util::collections::FxHashSet;
-use refineable::Refineable;
+use gpui_util::canonical_float_bits;
+use refineable::{IsEmpty, Refineable};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-
-/// Use this struct for interfacing with the 'debug_below' styling from your own elements.
-/// If a parent element has this style set on it, then this struct will be set as a global in
-/// GPUI.
-#[cfg(debug_assertions)]
-pub struct DebugBelow;
-
-#[cfg(debug_assertions)]
-impl crate::Global for DebugBelow {}
 
 /// How to fit the image into the bounds of the element.
 pub enum ObjectFit {
@@ -46,9 +38,25 @@ impl ObjectFit {
         bounds: Bounds<Pixels>,
         image_size: Size<DevicePixels>,
     ) -> Bounds<Pixels> {
-        let image_size = image_size.map(|dimension| Pixels::from(u32::from(dimension)));
+        self.fit(
+            bounds,
+            image_size.map(|dimension| Pixels::from(dimension.0.max(0) as f32)),
+        )
+    }
+
+    /// Like [`Self::get_bounds`], with the size the image is displayed at.
+    pub(crate) fn fit(&self, bounds: Bounds<Pixels>, image_size: Size<Pixels>) -> Bounds<Pixels> {
         let image_ratio = image_size.width / image_size.height;
         let bounds_ratio = bounds.size.width / bounds.size.height;
+
+        // Zero, negative, or non-finite dimensions make a ratio non-positive or non-finite.
+        let is_degenerate = |ratio: f32| !ratio.is_finite() || ratio <= 0.0;
+        if is_degenerate(image_ratio) || is_degenerate(bounds_ratio) {
+            return Bounds {
+                origin: bounds.origin,
+                size: size(px(0.), px(0.)),
+            };
+        }
 
         match self {
             ObjectFit::Fill => bounds,
@@ -327,13 +335,19 @@ pub struct Style {
     pub debug_below: bool,
 }
 
-impl Styled for StyleRefinement {
-    fn style(&mut self) -> &mut StyleRefinement {
-        self
-    }
-}
-
 impl StyleRefinement {
+    /// Whether nothing before paint, such as layout or the text color that children inherit, would
+    /// change by applying this refinement to an element.
+    pub(crate) fn only_affects_paint(&self) -> bool {
+        // Clear the properties known to be paint-only, so that any others count as affecting more.
+        let mut other = self.clone();
+        other.background = None;
+        other.border_color = None;
+        other.box_shadow = None;
+        other.mouse_cursor = None;
+        other.is_empty()
+    }
+
     /// The grid location of this element
     pub fn grid_location_mut(&mut self) -> &mut GridLocation {
         self.grid_location.get_or_insert_default()
@@ -424,20 +438,6 @@ pub enum TextOverflow {
     TruncateMiddle(SharedString),
 }
 
-/// How to align text within the element
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub enum TextAlign {
-    /// Align the text to the left of the element
-    #[default]
-    Left,
-
-    /// Center the text within the element
-    Center,
-
-    /// Align the text to the right of the element
-    Right,
-}
-
 /// The properties that can be used to style text in GPUI
 #[derive(Refineable, Clone, Debug, PartialEq)]
 #[refineable(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -457,7 +457,7 @@ pub struct TextStyle {
     /// The font size to use, in pixels or rems.
     pub font_size: AbsoluteLength,
 
-    /// The line height to use, in pixels or fractions
+    /// Line height in pixels, rems, or a multiplier of each element's font size.
     pub line_height: DefiniteLength,
 
     /// The font weight, e.g. bold
@@ -582,7 +582,7 @@ impl TextStyle {
 
 /// A highlight style to apply, similar to a `TextStyle` except
 /// for a single font, uniformly sized and spaced text.
-#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct HighlightStyle {
     /// The color of the text
     pub color: Option<Hsla>,
@@ -606,19 +606,40 @@ pub struct HighlightStyle {
     pub fade_out: Option<f32>,
 }
 
+impl HighlightStyle {
+    fn key(&self) -> impl Eq + Hash {
+        let Self {
+            color,
+            font_weight,
+            font_style,
+            background_color,
+            underline,
+            strikethrough,
+            fade_out,
+        } = self;
+        (
+            color,
+            font_weight,
+            font_style,
+            background_color,
+            underline,
+            strikethrough,
+            fade_out.map(canonical_float_bits),
+        )
+    }
+}
+
+impl PartialEq for HighlightStyle {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
 impl Eq for HighlightStyle {}
 
 impl Hash for HighlightStyle {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.color.hash(state);
-        self.font_weight.hash(state);
-        self.font_style.hash(state);
-        self.background_color.hash(state);
-        self.underline.hash(state);
-        self.strikethrough.hash(state);
-        state.write_u32(u32::from_be_bytes(
-            self.fade_out.map(|f| f.to_be_bytes()).unwrap_or_default(),
-        ));
+        self.key().hash(state);
     }
 }
 
@@ -673,13 +694,13 @@ impl Style {
                     (true, true) => return None,
                     // x visible, y hidden
                     (true, false) => Bounds::from_corners(
-                        point(min.x, bounds.origin.y),
-                        point(max.x, bounds.bottom_right().y),
+                        point(bounds.origin.x, min.y),
+                        point(bounds.bottom_right().x, max.y),
                     ),
                     // x hidden, y visible
                     (false, true) => Bounds::from_corners(
-                        point(bounds.origin.x, min.y),
-                        point(bounds.bottom_right().x, max.y),
+                        point(min.x, bounds.origin.y),
+                        point(max.x, bounds.bottom_right().y),
                     ),
                     // both hidden
                     (false, false) => Bounds::from_corners(min, max),
@@ -688,101 +709,6 @@ impl Style {
                 Some(ContentMask { bounds })
             }
         }
-    }
-
-    /// Paints the background of an element styled with this style.
-    pub fn paint(
-        &self,
-        bounds: Bounds<Pixels>,
-        window: &mut Window,
-        cx: &mut App,
-        continuation: impl FnOnce(&mut Window, &mut App),
-    ) {
-        #[cfg(debug_assertions)]
-        if self.debug_below {
-            cx.set_global(DebugBelow)
-        }
-
-        #[cfg(debug_assertions)]
-        if self.debug || cx.has_global::<DebugBelow>() {
-            window.paint_quad(crate::outline(bounds, crate::red(), BorderStyle::default()));
-        }
-
-        let rem_size = window.rem_size();
-        let corner_radii = self
-            .corner_radii
-            .to_pixels(rem_size)
-            .clamp_radii_for_quad_size(bounds.size);
-
-        window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
-
-        if let Some(material) = self.liquid_glass {
-            window.paint_liquid_glass(
-                &[GlassShape {
-                    bounds,
-                    corner_radii,
-                }],
-                material,
-            );
-        } else if let Some(refraction) = self.backdrop_refraction {
-            window.paint_backdrop(bounds, corner_radii, refraction);
-        }
-
-        let background_color = self.background.as_ref().and_then(Fill::color);
-        if background_color.is_some_and(|color| !color.is_transparent()) {
-            let mut border_color = match background_color {
-                Some(color) => match color.tag {
-                    BackgroundTag::Solid
-                    | BackgroundTag::PatternSlash
-                    | BackgroundTag::Checkerboard => color.solid,
-
-                    BackgroundTag::LinearGradient => color
-                        .colors
-                        .first()
-                        .map(|stop| stop.color)
-                        .unwrap_or_default(),
-                },
-                None => Hsla::default(),
-            };
-            border_color.a = 0.;
-            window.paint_quad(quad(
-                bounds,
-                corner_radii,
-                background_color.unwrap_or_default(),
-                Edges::default(),
-                border_color,
-                self.border_style,
-            ));
-        }
-
-        window.paint_inset_shadows(bounds, corner_radii, &self.box_shadow);
-
-        continuation(window, cx);
-
-        if self.is_border_visible() {
-            let border_widths = self.border_widths.to_pixels(rem_size);
-            let mut background = self.border_color.unwrap_or_default();
-            background.a = 0.;
-            window.paint_quad(quad(
-                bounds,
-                corner_radii,
-                background,
-                border_widths,
-                self.border_color.unwrap_or_default(),
-                self.border_style,
-            ));
-        }
-
-        #[cfg(debug_assertions)]
-        if self.debug_below {
-            cx.remove_global::<DebugBelow>();
-        }
-    }
-
-    fn is_border_visible(&self) -> bool {
-        self.border_color
-            .is_some_and(|color| !color.is_transparent())
-            && self.border_widths.any(|length| !length.is_zero())
     }
 }
 
@@ -839,33 +765,6 @@ impl Default for Style {
             debug_below: false,
         }
     }
-}
-
-/// The properties that can be applied to an underline.
-#[derive(
-    Refineable, Copy, Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema,
-)]
-pub struct UnderlineStyle {
-    /// The thickness of the underline.
-    pub thickness: Pixels,
-
-    /// The color of the underline.
-    pub color: Option<Hsla>,
-
-    /// Whether the underline should be wavy, like in a spell checker.
-    pub wavy: bool,
-}
-
-/// The properties that can be applied to a strikethrough.
-#[derive(
-    Refineable, Copy, Clone, Default, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema,
-)]
-pub struct StrikethroughStyle {
-    /// The thickness of the strikethrough.
-    pub thickness: Pixels,
-
-    /// The color of the strikethrough.
-    pub color: Option<Hsla>,
 }
 
 /// The kinds of fill that can be applied to a shape.
@@ -1007,6 +906,9 @@ impl From<Rgba> for HighlightStyle {
 }
 
 /// Combine and merge the highlights and ranges in the two iterators.
+///
+/// Where ranges overlap, later highlights are applied on top of earlier ones,
+/// and those in `b` on top of those in `a`.
 pub fn combine_highlights(
     a: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
     b: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
@@ -1024,7 +926,8 @@ pub fn combine_highlights(
     endpoints.sort_unstable_by_key(|(position, _, _)| *position);
     let mut endpoints = endpoints.into_iter().peekable();
 
-    let mut active_styles = FxHashSet::default();
+    // Ordered by ID, so overlapping highlights apply in the order they were given.
+    let mut active_styles = BTreeSet::new();
     let mut ix = 0;
     iter::from_fn(move || {
         while let Some((endpoint_ix, highlight_id, is_start)) = endpoints.peek() {
@@ -1350,7 +1253,7 @@ impl From<Position> for taffy::style::Position {
 
 #[cfg(test)]
 mod tests {
-    use crate::{blue, green, px, red, yellow};
+    use crate::{Styled, blue, green, px, red, yellow};
 
     use super::*;
 
@@ -1437,6 +1340,23 @@ mod tests {
             style_c, expected_style,
             "Blending styles should blend properties where possible and override all others"
         );
+    }
+
+    #[test]
+    fn combine_highlights_applies_later_highlights_last() {
+        let colors = [red(), green(), blue(), yellow()];
+        for first in colors {
+            for second in colors {
+                for third in colors {
+                    let combined = combine_highlights(
+                        [(0..4, first.into()), (0..4, second.into())],
+                        [(0..4, third.into())],
+                    )
+                    .collect::<Vec<_>>();
+                    assert_eq!(combined, [(0..4, third.into())]);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1542,6 +1462,276 @@ mod tests {
         assert_eq!(
             Some(FontWeight::SEMIBOLD),
             style.text_style().unwrap().font_weight
+        );
+    }
+
+    /// Degenerate dimensions (zero, negative, NaN, infinite) must yield an
+    /// empty rect at the bounds origin instead of NaN or infinite bounds.
+    fn assert_empty_at_origin(bounds: Bounds<Pixels>, origin: Point<Pixels>, context: &str) {
+        assert_eq!(
+            bounds.origin, origin,
+            "{context}: expected origin {origin:?}, got {:?}",
+            bounds.origin
+        );
+        assert_eq!(
+            bounds.size,
+            size(px(0.), px(0.)),
+            "{context}: expected zero size, got {:?}",
+            bounds.size
+        );
+    }
+
+    #[test]
+    fn object_fit_zero_image_dimensions_yield_empty_bounds() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(100.)));
+        let fits = [
+            ("Fill", ObjectFit::Fill),
+            ("Contain", ObjectFit::Contain),
+            ("Cover", ObjectFit::Cover),
+            ("ScaleDown", ObjectFit::ScaleDown),
+            ("None", ObjectFit::None),
+        ];
+
+        for (name, fit) in fits {
+            let result = fit.get_bounds(bounds, size(DevicePixels(0), DevicePixels(0)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image=(0,0)"));
+
+            let result = fit.get_bounds(bounds, size(DevicePixels(0), DevicePixels(100)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image=(0,100)"));
+
+            let result = fit.get_bounds(bounds, size(DevicePixels(100), DevicePixels(0)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image=(100,0)"));
+        }
+    }
+
+    #[test]
+    fn object_fit_zero_bounds_dimensions_yield_empty_bounds() {
+        let fits = [
+            ("Fill", ObjectFit::Fill),
+            ("Contain", ObjectFit::Contain),
+            ("Cover", ObjectFit::Cover),
+            ("ScaleDown", ObjectFit::ScaleDown),
+            ("None", ObjectFit::None),
+        ];
+        let image_size = size(DevicePixels(100), DevicePixels(100));
+
+        for (name, fit) in fits {
+            let bounds = Bounds::new(point(px(10.), px(20.)), size(px(0.), px(0.)));
+            let result = fit.get_bounds(bounds, image_size);
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} bounds=(0,0)"));
+
+            let bounds = Bounds::new(point(px(10.), px(20.)), size(px(0.), px(100.)));
+            let result = fit.get_bounds(bounds, image_size);
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} bounds=(0,100)"));
+
+            let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(0.)));
+            let result = fit.get_bounds(bounds, image_size);
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} bounds=(100,0)"));
+        }
+    }
+
+    #[test]
+    fn object_fit_negative_device_pixels_are_clamped_to_zero() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(100.)));
+        let fits = [
+            ("Fill", ObjectFit::Fill),
+            ("Contain", ObjectFit::Contain),
+            ("Cover", ObjectFit::Cover),
+            ("ScaleDown", ObjectFit::ScaleDown),
+            ("None", ObjectFit::None),
+        ];
+
+        for (name, fit) in fits {
+            // Negative dimensions must behave identically to zero dimensions,
+            // not wrap around to huge positive values via u32 conversion.
+            let negative = fit.get_bounds(bounds, size(DevicePixels(-10), DevicePixels(100)));
+            let zero = fit.get_bounds(bounds, size(DevicePixels(0), DevicePixels(100)));
+            assert_eq!(
+                negative, zero,
+                "{name}: DevicePixels(-10) should clamp to 0, not wrap via u32"
+            );
+
+            let negative = fit.get_bounds(bounds, size(DevicePixels(100), DevicePixels(-10)));
+            let zero = fit.get_bounds(bounds, size(DevicePixels(100), DevicePixels(0)));
+            assert_eq!(
+                negative, zero,
+                "{name}: DevicePixels(-10) height should clamp to 0"
+            );
+
+            let negative = fit.get_bounds(bounds, size(DevicePixels(-10), DevicePixels(-10)));
+            let zero = fit.get_bounds(bounds, size(DevicePixels(0), DevicePixels(0)));
+            assert_eq!(
+                negative, zero,
+                "{name}: both negative should clamp to (0,0)"
+            );
+        }
+    }
+
+    #[test]
+    fn object_fit_non_finite_dimensions_yield_empty_bounds() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(100.)));
+        let fits = [
+            ("Fill", ObjectFit::Fill),
+            ("Contain", ObjectFit::Contain),
+            ("Cover", ObjectFit::Cover),
+            ("ScaleDown", ObjectFit::ScaleDown),
+            ("None", ObjectFit::None),
+        ];
+
+        for (name, fit) in fits {
+            let result = fit.fit(bounds, size(px(f32::NAN), px(100.)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image width NaN"));
+
+            let result = fit.fit(bounds, size(px(100.), px(f32::NAN)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image height NaN"));
+
+            let result = fit.fit(bounds, size(px(f32::INFINITY), px(100.)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image width inf"));
+
+            let result = fit.fit(bounds, size(px(100.), px(f32::INFINITY)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image height inf"));
+
+            let result = fit.fit(bounds, size(px(f32::NEG_INFINITY), px(100.)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image width -inf"));
+
+            let nan_bounds = Bounds::new(point(px(10.), px(20.)), size(px(f32::NAN), px(100.)));
+            let result = fit.fit(nan_bounds, size(px(100.), px(100.)));
+            assert_empty_at_origin(
+                result,
+                nan_bounds.origin,
+                &format!("{name} bounds width NaN"),
+            );
+
+            let inf_bounds =
+                Bounds::new(point(px(10.), px(20.)), size(px(100.), px(f32::INFINITY)));
+            let result = fit.fit(inf_bounds, size(px(100.), px(100.)));
+            assert_empty_at_origin(
+                result,
+                inf_bounds.origin,
+                &format!("{name} bounds height inf"),
+            );
+        }
+    }
+
+    #[test]
+    fn object_fit_negative_pixels_dimensions_yield_empty_bounds() {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(100.)));
+        let fits = [
+            ("Fill", ObjectFit::Fill),
+            ("Contain", ObjectFit::Contain),
+            ("Cover", ObjectFit::Cover),
+            ("ScaleDown", ObjectFit::ScaleDown),
+            ("None", ObjectFit::None),
+        ];
+
+        for (name, fit) in fits {
+            let result = fit.fit(bounds, size(px(-10.), px(100.)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image width -10"));
+
+            let result = fit.fit(bounds, size(px(100.), px(-10.)));
+            assert_empty_at_origin(result, bounds.origin, &format!("{name} image height -10"));
+
+            let neg_bounds = Bounds::new(point(px(10.), px(20.)), size(px(-10.), px(100.)));
+            let result = fit.fit(neg_bounds, size(px(100.), px(100.)));
+            assert_empty_at_origin(
+                result,
+                neg_bounds.origin,
+                &format!("{name} bounds width -10"),
+            );
+
+            let neg_bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(-10.)));
+            let result = fit.fit(neg_bounds, size(px(100.), px(100.)));
+            assert_empty_at_origin(
+                result,
+                neg_bounds.origin,
+                &format!("{name} bounds height -10"),
+            );
+        }
+    }
+
+    #[test]
+    fn object_fit_valid_dimensions_unchanged() {
+        // Verify the fix doesn't change behavior for valid inputs.
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(100.), px(100.)));
+
+        // Contain: 200x100 image in 100x100 bounds -> 100x50 centered vertically.
+        let result =
+            ObjectFit::Contain.get_bounds(bounds, size(DevicePixels(200), DevicePixels(100)));
+        assert_eq!(result.size, size(px(100.), px(50.)));
+        assert_eq!(result.origin, point(px(0.), px(25.)));
+
+        // Cover: 200x100 image in 100x100 bounds -> 200x100 centered horizontally.
+        let result =
+            ObjectFit::Cover.get_bounds(bounds, size(DevicePixels(200), DevicePixels(100)));
+        assert_eq!(result.size, size(px(200.), px(100.)));
+        assert_eq!(result.origin, point(px(-50.), px(0.)));
+
+        // Fill: always returns bounds.
+        let result = ObjectFit::Fill.get_bounds(bounds, size(DevicePixels(200), DevicePixels(100)));
+        assert_eq!(result, bounds);
+
+        // None: returns image size at bounds origin.
+        let result = ObjectFit::None.get_bounds(bounds, size(DevicePixels(200), DevicePixels(100)));
+        assert_eq!(result.size, size(px(200.), px(100.)));
+        assert_eq!(result.origin, point(px(0.), px(0.)));
+
+        // ScaleDown: image smaller than bounds -> original size centered.
+        let result =
+            ObjectFit::ScaleDown.get_bounds(bounds, size(DevicePixels(50), DevicePixels(50)));
+        assert_eq!(result.size, size(px(50.), px(50.)));
+        assert_eq!(result.origin, point(px(25.), px(25.)));
+
+        // ScaleDown: image larger than bounds -> scales down like Contain.
+        let result =
+            ObjectFit::ScaleDown.get_bounds(bounds, size(DevicePixels(200), DevicePixels(100)));
+        assert_eq!(result.size, size(px(100.), px(50.)));
+        assert_eq!(result.origin, point(px(0.), px(25.)));
+    }
+
+    #[crate::test]
+    fn borders_inset_only_the_clipped_axis(cx: &mut crate::TestAppContext) {
+        use crate::{AvailableSpace, IntoElement as _, ParentElement as _, canvas, div};
+        use std::{cell::Cell, rc::Rc};
+
+        let mut cx = cx.add_empty_window();
+        let mut child_mask = |style: fn(crate::Div) -> crate::Div| {
+            let mask = Rc::new(Cell::new(None));
+            let painted = mask.clone();
+            cx.draw(
+                Point::default(),
+                size(AvailableSpace::MinContent, AvailableSpace::MinContent),
+                move |_, _| {
+                    style(div())
+                        .size(px(100.))
+                        .border_t(px(1.))
+                        .border_r(px(2.))
+                        .border_b(px(3.))
+                        .border_l(px(4.))
+                        .border_color(red())
+                        .child(canvas(
+                            |_, _, _| {},
+                            move |_, _, window, _| painted.set(Some(window.content_mask().bounds)),
+                        ))
+                        .into_any_element()
+                },
+            );
+            mask.get().expect("the child should paint")
+        };
+        let corners = |left, top, right, bottom| {
+            Bounds::from_corners(point(px(left), px(top)), point(px(right), px(bottom)))
+        };
+
+        assert_eq!(
+            child_mask(|div| div.overflow_y_hidden()),
+            corners(0., 1., 100., 97.)
+        );
+        assert_eq!(
+            child_mask(|div| div.overflow_x_hidden()),
+            corners(4., 0., 98., 100.)
+        );
+        assert_eq!(
+            child_mask(|div| div.overflow_hidden()),
+            corners(4., 1., 98., 97.)
         );
     }
 }

@@ -65,7 +65,7 @@ async fn receive_patches(
     process_id: u32,
     sender: async_channel::Sender<JumpTable>,
 ) -> Result<()> {
-    let stream = smol::net::TcpStream::connect(address)
+    let stream = async_io::Async::<std::net::TcpStream>::connect(address)
         .await
         .context("connecting to the dx development server")?;
     let (mut websocket, _) = async_tungstenite::client_async(endpoint, stream)
@@ -134,9 +134,9 @@ mod tests {
 
     #[test]
     fn receives_only_matching_patches_over_the_websocket() -> Result<()> {
-        smol::block_on(async {
-            let listener = smol::net::TcpListener::bind("127.0.0.1:0").await?;
-            let address = listener.local_addr()?;
+        pollster::block_on(async {
+            let listener = async_io::Async::<std::net::TcpListener>::bind(([127, 0, 0, 1], 0))?;
+            let address = listener.get_ref().local_addr()?;
             let (sender, receiver) = async_channel::bounded(16);
             let server = async {
                 let (stream, _) = listener.accept().await?;
@@ -230,7 +230,7 @@ mod tests {
                 erased,
                 component_renders: component_renders.clone(),
             });
-            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx))
                 .unwrap();
             let initial_renders = renders.get();
             let initial_component_renders = component_renders.get();
@@ -238,7 +238,7 @@ mod tests {
             assert!(initial_component_renders > 0);
 
             cx.update(|cx| cx.refresh_windows());
-            cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            cx.update_window(window.into(), |_, window, cx| window.draw(cx))
                 .unwrap();
             assert!(renders.get() > initial_renders);
             assert!(component_renders.get() > initial_component_renders);

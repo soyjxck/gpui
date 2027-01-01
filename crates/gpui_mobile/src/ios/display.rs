@@ -23,7 +23,7 @@ unsafe impl Sync for IosDisplay {}
 
 impl IosDisplay {
     /// Get the main screen.
-    pub fn main() -> Self {
+    pub(crate) fn main() -> Self {
         unsafe {
             let screen: *mut objc2::runtime::AnyObject = msg_send![class!(UIScreen), mainScreen];
             Self { screen }
@@ -31,7 +31,7 @@ impl IosDisplay {
     }
 
     /// Get all connected screens.
-    pub fn all() -> impl Iterator<Item = Self> {
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
         unsafe {
             let screens: *mut objc2::runtime::AnyObject = msg_send![class!(UIScreen), screens];
             let count: usize = msg_send![screens, count];
@@ -49,7 +49,7 @@ impl IosDisplay {
     }
 
     /// Get the native scale factor of this screen.
-    pub fn native_scale(&self) -> f32 {
+    pub(crate) fn native_scale(&self) -> f32 {
         unsafe {
             let scale: f64 = msg_send![self.screen, nativeScale];
             scale as f32
@@ -57,7 +57,7 @@ impl IosDisplay {
     }
 
     /// Get the current scale factor (may differ from native if zoomed).
-    pub fn scale(&self) -> f32 {
+    pub(crate) fn scale(&self) -> f32 {
         unsafe {
             let scale: f64 = msg_send![self.screen, scale];
             scale as f32

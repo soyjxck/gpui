@@ -17,10 +17,11 @@ use crate::frame_demand::FrameDemand;
 
 use gpui::{
     AnyWindowHandle, AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, Capslock,
-    DevicePixels, DispatchEventResult, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
-    RequestFrameOptions, Scene, Size, TileId, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowParams, WindowVisibility, point, px, size,
+    DevicePixels, DispatchEventResult, DrawOutcome, GpuSpecs, Modifiers, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
+    PromptLevel, RequestFrameOptions, Scene, Size, TileId, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowParams, WindowVisibility,
+    point, px, size,
 };
 use gpui_wgpu::{GpuContext, WgpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 use objc2::encode::{Encode, Encoding, RefEncode};
@@ -36,7 +37,6 @@ use std::{
     ffi::c_void,
     ptr::{self, NonNull},
     rc::Rc,
-    sync::Arc,
 };
 
 const GPUI_WINDOW_IVAR: &str = "gpui_window_ptr";
@@ -619,7 +619,7 @@ pub(crate) struct IosWindow {
     /// Callback for should close
     should_close_callback: RefCell<Option<Box<dyn FnMut() -> bool>>>,
     /// Callback for hit test
-    hit_test_callback: RefCell<Option<Box<dyn FnMut() -> Option<WindowControlArea>>>>,
+    hit_test_callback: RefCell<Option<Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>>>,
     /// Callback for close
     close_callback: RefCell<Option<Box<dyn FnOnce()>>>,
     /// Callback for appearance changes
@@ -655,7 +655,7 @@ impl Drop for IosWindow {
 }
 
 impl IosWindow {
-    pub fn new(handle: AnyWindowHandle, _params: WindowParams) -> anyhow::Result<Self> {
+    pub(crate) fn new(handle: AnyWindowHandle, _params: WindowParams) -> anyhow::Result<Self> {
         // Create the window on the main screen
         let screen = IosDisplay::main();
         let screen_bounds = screen.bounds();
@@ -798,7 +798,7 @@ impl IosWindow {
                 flags: wgpu::InstanceFlags::default(),
                 backend_options: wgpu::BackendOptions::default(),
                 memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
-                // wgpu 29 uses the instance display when the renderer creates
+                // wgpu uses the instance display when the renderer creates
                 // a surface without an explicit raw display handle.
                 display: Some(Box::new(raw_window)),
             });
@@ -850,12 +850,12 @@ impl IosWindow {
     }
 
     /// Get the raw pointer to the UIViewController.
-    pub fn view_controller_ptr(&self) -> *mut AnyObject {
+    pub(crate) fn view_controller_ptr(&self) -> *mut AnyObject {
         self.view_controller
     }
 
     /// Get the raw pointer to the GPUIMetalView.
-    pub fn metal_view_ptr(&self) -> *mut AnyObject {
+    pub(crate) fn metal_view_ptr(&self) -> *mut AnyObject {
         self.view
     }
 
@@ -958,7 +958,7 @@ impl IosWindow {
     /// Forward raw contacts to GPUI's gesture recognizer. It owns tap synthesis,
     /// long press, claimed control drags, pan scrolling, and scroll momentum;
     /// [`FlingGuard`] keeps a contact that stops a fling from inheriting its axis.
-    pub fn handle_touch(&self, touch: *mut AnyObject, _event: *mut AnyObject) {
+    pub(crate) fn handle_touch(&self, touch: *mut AnyObject, _event: *mut AnyObject) {
         let position = touch_location_in_view(touch, self.view);
         let phase = match touch_phase(touch) {
             UITouchPhase::Began => gpui::TouchPhase::Started,
@@ -993,6 +993,7 @@ impl IosWindow {
                 position,
                 predicted_position: None,
                 force: None,
+                timestamp: touch_sampled_at(touch),
             };
             self.fling_guard.borrow_mut().relay(
                 event,
@@ -1012,7 +1013,7 @@ impl IosWindow {
     /// Returns `(top, bottom, left, right)` in logical points.
     /// These represent the areas occupied by system UI (status bar,
     /// home indicator, camera notch) that content should avoid.
-    pub fn safe_area_insets(&self) -> (f32, f32, f32, f32) {
+    pub(crate) fn safe_area_insets(&self) -> (f32, f32, f32, f32) {
         if self.view.is_null() {
             return (0.0, 0.0, 0.0, 0.0);
         }
@@ -1059,7 +1060,7 @@ impl IosWindow {
     /// iteration via `performSelector:withObject:afterDelay:` to avoid re-entering
     /// GPUI's event dispatch while an entity lease is active (UIKit's keyboard
     /// presentation can synchronously trigger layout callbacks).
-    pub fn show_keyboard_with_type(&self, keyboard_type: crate::KeyboardType) {
+    pub(crate) fn show_keyboard_with_type(&self, keyboard_type: crate::KeyboardType) {
         log::info!("GPUI iOS: Showing keyboard (type={:?})", keyboard_type);
         unsafe {
             let kb_type = super::text_input::ui_keyboard_type(keyboard_type);
@@ -1089,7 +1090,7 @@ impl IosWindow {
     /// has (see [`set_keyboard_input`](Self::set_keyboard_input)).
     ///
     /// Deferred like `show_keyboard_with_type`.
-    pub fn show_keyboard_as_configured(&self) {
+    pub(crate) fn show_keyboard_as_configured(&self) {
         if self.text_input_view.is_null() {
             return;
         }
@@ -1104,7 +1105,7 @@ impl IosWindow {
 
     /// Set what the focused field asks of the keyboard: its type, secure entry
     /// and return key. A keyboard that is already up is reloaded in place.
-    pub fn set_keyboard_input(
+    pub(crate) fn set_keyboard_input(
         &self,
         keyboard_type: crate::KeyboardType,
         secure: bool,
@@ -1127,7 +1128,7 @@ impl IosWindow {
     ///
     /// Deferred to the next run-loop iteration (like `show_keyboard_with_type`)
     /// to avoid re-entering GPUI event dispatch.
-    pub fn hide_keyboard(&self) {
+    pub(crate) fn hide_keyboard(&self) {
         log::info!("GPUI iOS: Hiding keyboard");
         unsafe {
             let _: () = msg_send![self.text_input_view, gpuiResetComposition];
@@ -1140,7 +1141,7 @@ impl IosWindow {
     }
 
     /// Handle text input from the software keyboard
-    pub fn handle_text_input(&self, text: *mut AnyObject) {
+    pub(crate) fn handle_text_input(&self, text: *mut AnyObject) {
         if text.is_null() {
             return;
         }
@@ -1201,7 +1202,7 @@ impl IosWindow {
     /// backspace key.  We dispatch a special sentinel ("\x08") through the
     /// global text input callback so the active TextInput component can
     /// remove the last character.
-    pub fn handle_delete_backward(&self) {
+    pub(crate) fn handle_delete_backward(&self) {
         log::info!("GPUI iOS: deleteBackward");
 
         // Try the global callback first (backspace = "\x08")
@@ -1242,7 +1243,7 @@ impl IosWindow {
     }
 
     /// Handle a key event from an external keyboard
-    pub fn handle_key_event(&self, key_code: u32, modifier_flags: u32, is_key_down: bool) {
+    pub(crate) fn handle_key_event(&self, key_code: u32, modifier_flags: u32, is_key_down: bool) {
         use super::text_input::{
             key_code_to_key_down, key_code_to_key_up, key_code_to_string,
             modifier_flags_to_modifiers,
@@ -1293,7 +1294,7 @@ impl IosWindow {
     ///
     /// This is called by the FFI layer when the app transitions between
     /// foreground and background states.
-    pub fn notify_active_status_change(&self, is_active: bool) {
+    pub(crate) fn notify_active_status_change(&self, is_active: bool) {
         log::info!("GPUI iOS: Window active status changed to: {}", is_active);
 
         if let Some(callback) = self.active_status_callback.borrow_mut().as_mut() {
@@ -1313,7 +1314,7 @@ impl IosWindow {
     /// Called from `viewDidLayoutSubviews` on the GPUIViewController.
     /// Queries the current UIView bounds, updates the stored bounds/scale,
     /// reconfigures the Metal layer + wgpu surface, and fires the resize callback.
-    pub fn handle_layout_change(&self) {
+    pub(crate) fn handle_layout_change(&self) {
         unsafe {
             let view_bounds: ObjcCGRect = msg_send![self.view, bounds];
             let screen: *mut AnyObject = msg_send![class!(UIScreen), mainScreen];
@@ -1643,7 +1644,10 @@ impl PlatformWindow for IosWindow {
         *self.should_close_callback.borrow_mut() = Some(callback);
     }
 
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+    fn on_hit_test_window_control(
+        &self,
+        callback: Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>,
+    ) {
         *self.hit_test_callback.borrow_mut() = Some(callback);
     }
 
@@ -1655,23 +1659,27 @@ impl PlatformWindow for IosWindow {
         *self.appearance_changed_callback.borrow_mut() = Some(callback);
     }
 
-    fn draw(&self, scene: &Scene) {
-        let mut guard = self.renderer.lock();
-        if let Some(renderer) = guard.as_mut() {
-            renderer.draw(scene);
+    fn draw(&self, scene: &Scene) -> DrawOutcome {
+        if self
+            .renderer
+            .lock()
+            .as_mut()
+            .is_some_and(|renderer| renderer.draw(scene))
+        {
+            DrawOutcome::Presented
         } else {
-            log::trace!("GPUI iOS: draw called but no renderer available");
+            DrawOutcome::Deferred
         }
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         let guard = self.renderer.lock();
         if let Some(renderer) = guard.as_ref() {
             renderer.sprite_atlas().clone()
         } else {
             // Fallback: return a dummy atlas so GPUI doesn't panic before
             // the renderer is initialised.
-            Arc::new(FallbackAtlas::new())
+            Rc::new(FallbackAtlas::new())
         }
     }
 

@@ -18,9 +18,10 @@ individual features such as `media_session` as needed.
 
 Use [the tap counter](../gpui_platform/examples/android_smoke.rs) as a small
 NativeActivity host. Pass the AndroidApp to `gpui_platform::android_application`
-once in `android_main`. The window and event loop must share the platform
-registered by that call. Embedded SurfaceView hosts have their own registration
-in [host.rs](src/android/host.rs).
+once each time Android calls `android_main`. A recreated activity gets a new
+native thread and event loop. Use the platform registered for that activity
+and release any handles to the previous one. Embedded SurfaceView hosts have
+their own registration in [host.rs](src/android/host.rs).
 
 With the Rust target installed and the NDK C compiler, archiver and Cargo linker
 configured for arm64 Android API 26, run from the workspace root.
@@ -70,7 +71,7 @@ lifetimes, input, resizing and lifecycle events. Use one host per app.
 ```sh
 cargo test --locked -p gpui-mobile
 cargo test --locked -p gpui-mobile --no-default-features
-cargo check --locked --target aarch64-apple-ios -p gpui_platform -p gpui-mobile --features gpui_platform/runtime_shaders
+cargo check --locked --target aarch64-apple-ios -p gpui_platform -p gpui-mobile --features runtime_shaders
 cargo check --locked --target aarch64-linux-android -p gpui_platform -p gpui-mobile
 ```
 

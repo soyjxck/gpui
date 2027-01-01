@@ -1,19 +1,19 @@
-use gpui_util::collections::FxHashMap;
-use std::rc::Rc;
+use std::{rc::Rc, time::Duration};
 
 use gpui::{
     Capslock, ClipboardEntry, ClipboardItem, ClipboardString, DispatchEventResult, GestureTuning,
-    Image, ImageFormat, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, ModifiersChangedEvent,
-    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
-    Pixels, PlatformInput, Point, ScrollDelta, ScrollEvent, ScrollSource, TouchEvent, TouchId,
-    TouchPhase, point, px,
+    Image, ImageFormat, Instant, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, NavigationDirection, Pixels, PlatformInput, Point, ScrollEvent, ScrollSource,
+    TouchEvent, TouchPhase, point, px,
 };
 use wasm_bindgen::prelude::*;
 
+use crate::event_translation::{DomKey, compute_key_char, keystroke_modifiers, wheel_scroll_delta};
 use crate::ime_mirror::ImeMirror;
 use crate::window::WebWindowInner;
 
-pub struct WebEventListeners {
+pub(crate) struct WebEventListeners {
     _handles: Vec<EventListenerHandle>,
 }
 
@@ -92,30 +92,6 @@ pub(crate) struct ClickState {
     current_count: usize,
 }
 
-#[derive(Default)]
-pub(crate) struct TouchIds {
-    next: u64,
-    active: FxHashMap<i32, TouchId>,
-}
-
-impl TouchIds {
-    fn start(&mut self, pointer_id: i32) -> Option<TouchId> {
-        let next = self.next.checked_add(1)?;
-        let touch_id = TouchId(self.next);
-        self.next = next;
-        self.active.insert(pointer_id, touch_id);
-        Some(touch_id)
-    }
-
-    fn active(&self, pointer_id: i32) -> Option<TouchId> {
-        self.active.get(&pointer_id).copied()
-    }
-
-    fn end(&mut self, pointer_id: i32) -> Option<TouchId> {
-        self.active.remove(&pointer_id)
-    }
-}
-
 impl Default for ClickState {
     fn default() -> Self {
         Self {
@@ -145,7 +121,7 @@ impl ClickState {
 }
 
 impl WebWindowInner {
-    pub fn register_event_listeners(self: &Rc<Self>) -> WebEventListeners {
+    pub(crate) fn register_event_listeners(self: &Rc<Self>) -> WebEventListeners {
         let mut handles = vec![
             self.register_pointer_down(),
             self.register_pointer_up(),
@@ -275,6 +251,7 @@ impl WebWindowInner {
                     position,
                     predicted_position: None,
                     force: None,
+                    timestamp: event_sampled_at(&event),
                 }));
                 // Keyboard and IME focus intentionally do not change here:
                 // whether this touch is a tap or a pan is only known at
@@ -348,6 +325,7 @@ impl WebWindowInner {
                     position,
                     predicted_position: None,
                     force: None,
+                    timestamp: event_sampled_at(&event),
                 }));
 
                 // A keyboard opening or closing mid-gesture reflows the
@@ -464,6 +442,7 @@ impl WebWindowInner {
                     position: pointer_position_in_element(&event),
                     predicted_position: None,
                     force: None,
+                    timestamp: event_sampled_at(&event),
                 }));
             } else {
                 this.pressed_button.set(None);
@@ -598,6 +577,7 @@ impl WebWindowInner {
                     position,
                     predicted_position: predicted_pointer_position(&event, position),
                     force: None,
+                    timestamp: event_sampled_at(&event),
                 }));
                 return;
             }
@@ -658,15 +638,11 @@ impl WebWindowInner {
             let position = mouse_position_in_element(mouse_event);
             let modifiers = modifiers_from_wheel_event(mouse_event, this.is_mac);
 
-            let delta_mode = event.delta_mode();
-            let delta = if delta_mode == 1 {
-                ScrollDelta::Lines(point(-event.delta_x() as f32, -event.delta_y() as f32))
-            } else {
-                ScrollDelta::Pixels(point(
-                    px(-event.delta_x() as f32),
-                    px(-event.delta_y() as f32),
-                ))
-            };
+            let delta = wheel_scroll_delta(
+                event.delta_mode(),
+                event.delta_x() as f32,
+                event.delta_y() as f32,
+            );
 
             {
                 let mut current_state = this.state.borrow_mut();
@@ -725,14 +701,13 @@ impl WebWindowInner {
                 }));
             }
 
-            let key = dom_key_to_gpui_key(&event);
-
-            if is_modifier_only_key(&key) {
+            let Some(keystroke) = keystroke_from_keyboard_event(&event, modifiers, this.is_mac)
+            else {
                 return;
-            }
+            };
 
             let is_held = event.repeat();
-            let key_char = compute_key_char(&event, &key, &modifiers);
+            let key_char = keystroke.key_char.clone();
 
             // The software keyboard must edit the mirror itself: cancelling
             // keydown prevents iOS from updating its autocorrect context and
@@ -743,21 +718,22 @@ impl WebWindowInner {
                 && !modifiers.platform
                 && !modifiers.control
                 && !modifiers.alt
-                && (key_char.is_some() || matches!(key.as_str(), "backspace" | "delete" | "enter"))
+                && (key_char.is_some()
+                    || matches!(keystroke.key.as_str(), "backspace" | "delete" | "enter"))
             {
                 return;
             }
 
-            let keystroke = Keystroke {
-                modifiers: keystroke_modifiers(&key, modifiers),
-                key,
-                key_char: key_char.clone(),
-            };
-
             let result = this.dispatch_input(PlatformInput::KeyDown(KeyDownEvent {
                 keystroke,
                 is_held,
-                prefer_character_input: false,
+                // The keystroke names the key without AltGr, so a binding such as
+                // `ctrl-alt-a` could otherwise swallow a typed `ą`. Firefox also
+                // reports Option as AltGraph, but there bindings come first, as in
+                // GPUI's macOS platform.
+                prefer_character_input: !this.is_mac
+                    && modifiers.alt
+                    && event.get_modifier_state("AltGraph"),
             }));
 
             if let Some(result) = result {
@@ -804,18 +780,9 @@ impl WebWindowInner {
                 }));
             }
 
-            let key = dom_key_to_gpui_key(&event);
-
-            if is_modifier_only_key(&key) {
+            let Some(keystroke) = keystroke_from_keyboard_event(&event, modifiers, this.is_mac)
+            else {
                 return;
-            }
-
-            let key_char = compute_key_char(&event, &key, &modifiers);
-
-            let keystroke = Keystroke {
-                modifiers: keystroke_modifiers(&key, modifiers),
-                key,
-                key_char,
             };
 
             let result = this.dispatch_input(PlatformInput::KeyUp(KeyUpEvent { keystroke }));
@@ -864,8 +831,9 @@ impl WebWindowInner {
                 return;
             }
 
-            let old_units: Vec<u16> = old_value.encode_utf16().collect();
-            let new_units: Vec<u16> = new_value.encode_utf16().collect();
+            let (selection_start, selection_end) = this.ime_mirror.stored_selection();
+            let selection_start = selection_start as usize;
+            let selection_end = selection_end as usize;
 
             // A prefix/suffix diff is ambiguous when the inserted text
             // shares characters with what follows it (inserting "pactor "
@@ -879,43 +847,35 @@ impl WebWindowInner {
                 .ime_mirror
                 .selection_start()
                 .map(|caret| caret as usize);
-            let anchored_suffix_length = post_edit_caret
-                .map(|caret| new_units.len().saturating_sub(caret))
-                .filter(|&suffix_length| {
-                    suffix_length <= old_units.len()
-                        && old_units[old_units.len() - suffix_length..]
-                            == new_units[new_units.len() - suffix_length..]
-                });
-            let suffix_length = anchored_suffix_length.unwrap_or_else(|| {
-                old_units
-                    .iter()
-                    .rev()
-                    .zip(new_units.iter().rev())
-                    .take_while(|(old_unit, new_unit)| old_unit == new_unit)
-                    .count()
-            });
-            let prefix_length = old_units
-                .iter()
-                .zip(&new_units)
-                .take_while(|(old_unit, new_unit)| old_unit == new_unit)
+            let mut removed_after_selection = old_value
+                .encode_utf16()
                 .count()
-                .min(old_units.len() - suffix_length)
-                .min(new_units.len() - suffix_length);
+                .saturating_sub(selection_end);
+            let mut new_end = new_value.encode_utf16().count();
+            let mut inserted_text = new_value.as_str();
+            for ch in old_value.chars().rev() {
+                if Some(new_end) == post_edit_caret || ch.len_utf16() > removed_after_selection {
+                    break;
+                }
+                let Some(rest) = inserted_text.strip_suffix(ch) else {
+                    break;
+                };
+                inserted_text = rest;
+                removed_after_selection -= ch.len_utf16();
+                new_end -= ch.len_utf16();
+            }
 
-            let inserted_text = String::from_utf16_lossy(
-                &new_units[prefix_length..new_units.len() - suffix_length],
-            );
-            let replaced_old_end = old_units.len() - suffix_length;
-
-            // The edit's shape relative to the element's pre-edit selection.
-            // The element is private to the IME and these syncs, so the
-            // stored selection is exact.
-            let (element_selection_start, element_selection_end) =
-                this.ime_mirror.stored_selection();
-            let removed_before_selection =
-                (element_selection_start as usize).saturating_sub(prefix_length);
-            let removed_after_selection =
-                replaced_old_end.saturating_sub(element_selection_end as usize);
+            let mut removed_before_selection = selection_start;
+            for ch in old_value.chars() {
+                if ch.len_utf16() > removed_before_selection {
+                    break;
+                }
+                let Some(rest) = inserted_text.strip_prefix(ch) else {
+                    break;
+                };
+                inserted_text = rest;
+                removed_before_selection -= ch.len_utf16();
+            }
 
             let applied = this.with_input_handler(|handler| {
                 let Some(selection) = handler.selected_text_range(false) else {
@@ -926,7 +886,7 @@ impl WebWindowInner {
                     .start
                     .saturating_sub(removed_before_selection)
                     ..selection.range.end + removed_after_selection;
-                handler.replace_text_in_range(Some(range), &inserted_text);
+                handler.replace_text_in_range(Some(range), inserted_text);
                 true
             });
             if applied != Some(true) {
@@ -1052,7 +1012,7 @@ impl WebWindowInner {
     }
 
     /// Paste is delivered through the DOM `paste` event rather than
-    /// `Platform::read_from_clipboard`: the browser's asynchronous clipboard
+    /// `Platform::read_clipboard`: the browser's asynchronous clipboard
     /// read API cannot fit that synchronous signature, while `ClipboardEvent`
     /// exposes `clipboardData` synchronously inside the event. It fires for
     /// any browser-initiated paste (keyboard, menu bar, context menu).
@@ -1213,9 +1173,11 @@ impl WebWindowInner {
 
     fn register_pointer_enter(self: &Rc<Self>) -> EventListenerHandle {
         let this = Rc::clone(self);
-        self.listen("pointerenter", move |_event: JsValue| {
+        self.listen("pointerenter", move |event: JsValue| {
+            let event: web_sys::PointerEvent = event.unchecked_into();
             {
                 let mut state = this.state.borrow_mut();
+                state.mouse_position = pointer_position_in_element(&event);
                 state.is_hovered = true;
             }
             this.with_callback(
@@ -1226,40 +1188,26 @@ impl WebWindowInner {
     }
 }
 
-fn dom_key_to_gpui_key(event: &web_sys::KeyboardEvent) -> String {
-    let key = event.key();
-    match key.as_str() {
-        "Enter" => "enter".to_string(),
-        "Backspace" => "backspace".to_string(),
-        "Tab" => "tab".to_string(),
-        "Escape" => "escape".to_string(),
-        "Delete" => "delete".to_string(),
-        " " => "space".to_string(),
-        "ArrowLeft" => "left".to_string(),
-        "ArrowRight" => "right".to_string(),
-        "ArrowUp" => "up".to_string(),
-        "ArrowDown" => "down".to_string(),
-        "Home" => "home".to_string(),
-        "End" => "end".to_string(),
-        "PageUp" => "pageup".to_string(),
-        "PageDown" => "pagedown".to_string(),
-        "Insert" => "insert".to_string(),
-        "Control" => "control".to_string(),
-        "Alt" => "alt".to_string(),
-        "Shift" => "shift".to_string(),
-        "Meta" => "platform".to_string(),
-        "CapsLock" => "capslock".to_string(),
-        other => {
-            if let Some(rest) = other.strip_prefix('F') {
-                if let Ok(number) = rest.parse::<u8>() {
-                    if (1..=35).contains(&number) {
-                        return format!("f{number}");
-                    }
-                }
-            }
-            other.to_lowercase()
-        }
+/// Returns `None` for keys that are not keystrokes on their own, such as Shift.
+fn keystroke_from_keyboard_event(
+    event: &web_sys::KeyboardEvent,
+    modifiers: Modifiers,
+    is_mac: bool,
+) -> Option<Keystroke> {
+    let dom_key = DomKey {
+        key: &event.key(),
+        code: &event.code(),
+        key_code: event.key_code(),
+    };
+    let key = dom_key.to_gpui_key(modifiers, is_mac);
+    if is_modifier_only_key(&key) {
+        return None;
     }
+    Some(Keystroke {
+        modifiers: keystroke_modifiers(&key, modifiers),
+        key,
+        key_char: compute_key_char(dom_key.key, modifiers, is_mac),
+    })
 }
 
 fn dom_mouse_button_to_gpui(button: i16) -> MouseButton {
@@ -1353,18 +1301,6 @@ pub(crate) fn platform_info(browser_window: &web_sys::Window) -> gpui::PlatformI
     }
 }
 
-/// Drops Shift from symbol keystrokes, as GPUI's Linux platform does.
-fn keystroke_modifiers(key: &str, mut modifiers: Modifiers) -> Modifiers {
-    // Browsers report the shifted character as the key (Shift+1 arrives as `!`),
-    // so keeping Shift would produce `shift-!`, which never matches a `!`
-    // binding. Shift stays on letters, where it distinguishes case, and on named
-    // keys such as `tab` and `enter`.
-    if modifiers.shift && key.chars().count() == 1 && key.to_lowercase() == key.to_uppercase() {
-        modifiers.shift = false;
-    }
-    modifiers
-}
-
 fn is_modifier_only_key(key: &str) -> bool {
     matches!(
         key,
@@ -1384,34 +1320,6 @@ fn keystroke_inserts_text(modifiers: &Modifiers, is_mac: bool) -> bool {
     } else {
         modifiers.is_subset_of(&Modifiers::shift()) || (modifiers.control && modifiers.alt)
     }
-}
-
-fn compute_key_char(
-    event: &web_sys::KeyboardEvent,
-    gpui_key: &str,
-    modifiers: &Modifiers,
-) -> Option<String> {
-    // AltGr arrives as control+alt with the composed character in
-    // `event.key()`; bare Command/Control combinations are not text.
-    if (modifiers.platform || modifiers.control) && !(modifiers.control && modifiers.alt) {
-        return None;
-    }
-
-    if is_modifier_only_key(gpui_key) {
-        return None;
-    }
-
-    if gpui_key == "space" {
-        return Some(" ".to_string());
-    }
-
-    let raw_key = event.key();
-
-    if raw_key.len() == 1 {
-        return Some(raw_key);
-    }
-
-    None
 }
 
 fn pointer_position_in_element(event: &web_sys::PointerEvent) -> Point<Pixels> {
@@ -1476,42 +1384,19 @@ fn predicted_pointer_position(
     ))
 }
 
+/// When the browser sampled `event`, as an [`Instant`].
+///
+/// An event's `timeStamp` and `performance.now()` count from the same time
+/// origin, so their difference is the sample's age, which is taken off
+/// [`Instant::now`].
+fn event_sampled_at(event: &web_sys::Event) -> Option<Instant> {
+    let performance = web_sys::window()?.performance()?;
+    let age_ms = (performance.now() - event.time_stamp()).max(0.);
+    let age = Duration::try_from_secs_f64(age_ms / 1000.).ok()?;
+    Instant::now().checked_sub(age)
+}
+
 fn mouse_position_in_element(event: &web_sys::MouseEvent) -> Point<Pixels> {
     // offset_x/offset_y give position relative to the target element's padding edge
     point(px(event.offset_x() as f32), px(event.offset_y() as f32))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn browser_pointer_id_reuse_gets_a_new_touch_id() {
-        let mut touch_ids = TouchIds::default();
-        let first = touch_ids.start(7).expect("first touch id");
-        let concurrent = touch_ids.start(8).expect("concurrent touch id");
-
-        assert_ne!(first, concurrent);
-        assert_eq!(touch_ids.active(7), Some(first));
-        assert_eq!(touch_ids.end(7), Some(first));
-        assert_eq!(touch_ids.active(7), None);
-
-        let reused = touch_ids.start(7).expect("reused pointer touch id");
-        assert_ne!(reused, first);
-        assert_ne!(reused, concurrent);
-    }
-
-    #[test]
-    fn shift_is_dropped_only_from_symbol_keys() {
-        let shift = Modifiers::shift();
-        assert_eq!(keystroke_modifiers("!", shift), Modifiers::none());
-        assert_eq!(keystroke_modifiers("?", shift), Modifiers::none());
-        assert_eq!(keystroke_modifiers("a", shift), shift);
-        assert_eq!(keystroke_modifiers("tab", shift), shift);
-        let control_shift = Modifiers::control_shift();
-        assert_eq!(
-            keystroke_modifiers("!", control_shift),
-            Modifiers::control()
-        );
-    }
 }

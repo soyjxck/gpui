@@ -74,11 +74,15 @@ gpui.workspace = true
 [target.'cfg(target_os = "ios")'.dependencies]
 # Objective-C runtime
 objc2 = "0.6"
+objc2-foundation.workspace = true
+objc2-ui-kit.workspace = true
+dispatch2 = { workspace = true, features = ["objc2"] }
+gpui_platform_apple.workspace = true
 
 # Apple frameworks
 core-foundation     = "0.10"
 core-foundation-sys = "0.8"
-core-graphics       = "0.24"
+core-graphics.workspace = true
 core-text.workspace = true
 uuid                = { version = "1", features = ["v4", "v5"] }
 block2              = "0.6"
@@ -91,8 +95,8 @@ gpui_wgpu = { package = "gpui_renderer_wgpu", path = "../gpui_renderer_wgpu", fe
 pathfinder_geometry = "0.5"
 smallvec            = { version = "1.6", features = ["union", "const_new"] }
 
-# font-kit (same registry package as gpui_renderer_wgpu uses)
-font-kit = { package = "zed-font-kit", version = "=0.3.0" }
+# Share the exact same font-kit types as the renderer.
+font-kit = { workspace = true, features = ["source"] }
 
 # ── Android ──────────────────────────────────────────────────────────────────
 
@@ -114,10 +118,8 @@ ndk-sys     = "0.6"
 # activity's content view. `embedded-dex` carries its one Java class
 # (dev.accesskit.android.Delegate) inside the crate, so no Java source or
 # Gradle change is needed. It uses jni 0.21 (re-exported), not 0.22 above.
-# Pinned to 0.7.5: it needs accesskit ^0.24.1, which fits the accesskit 0.24
-# that gpui 0.3.0 depends on (0.9 needs accesskit 0.25, so the two would not
-# share one `TreeUpdate` type).
-accesskit_android = { version = "=0.7.5", features = ["embedded-dex"] }
+# This line uses GPUI's AccessKit 0.25 tree types and the existing JNI 0.21 bridge.
+accesskit_android = { version = "0.9.1", features = ["embedded-dex"] }
 
 # Activity glue layer
 android-activity = { version = "0.6.1", features = ["native-activity"] }
@@ -129,11 +131,11 @@ android_logger = "0.15"
 # Android uses Cosmic Text and system fonts; font-kit pulls in desktop Fontconfig.
 gpui_wgpu = { package = "gpui_renderer_wgpu", path = "../gpui_renderer_wgpu" }
 
-# rustc-hash is required by the PlatformKeyboardMapper trait signature
 rustc-hash.workspace = true
 uuid       = { version = "1", features = ["v5"] }
 
 # ── dev ──────────────────────────────────────────────────────────────────────
 
 [dev-dependencies]
+rustc-hash.workspace = true
 gpui = { workspace = true, features = ["test-support"] }

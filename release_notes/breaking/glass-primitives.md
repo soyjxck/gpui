@@ -1,0 +1,1 @@
+gpui: Update exhaustive matches for `Primitive::Backdrop(Rc<Backdrop>)` and `PrimitiveBatch::Backdrops`. Pass a `Backdrop` directly to `Scene::insert_primitive` to wrap it. Custom renderers must sample the scene drawn so far for each panel. In full `Style` and `StyleRefinement` literals, set `backdrop_refraction` and `liquid_glass` to `None` to keep the existing appearance.

@@ -1,0 +1,1 @@
+gpui-mobile: The Android JNI helpers `init_platform` and `platform` return owned `Arc<AndroidPlatform>` handles in place of static references. Register each new activity in `android_main` and drop the old handles when it exits. Pass `&mut Env` to `jni::activity` to obtain a JNI local reference. Keep the window's `Rc<dyn PlatformAtlas>` on its owner thread.

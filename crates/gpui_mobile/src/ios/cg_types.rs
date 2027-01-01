@@ -15,7 +15,7 @@ use objc2::encode::{Encode, Encoding, RefEncode};
 /// Layout: `{ origin: { x: f64, y: f64 }, size: { width: f64, height: f64 } }`
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ObjcCGRect {
+pub(crate) struct ObjcCGRect {
     pub x: f64,
     pub y: f64,
     pub width: f64,
@@ -38,7 +38,7 @@ unsafe impl RefEncode for ObjcCGRect {
 
 impl ObjcCGRect {
     #[allow(dead_code)]
-    pub fn from_cg(r: CGRect) -> Self {
+    pub(crate) fn from_cg(r: CGRect) -> Self {
         Self {
             x: r.origin.x,
             y: r.origin.y,
@@ -48,7 +48,7 @@ impl ObjcCGRect {
     }
 
     #[allow(dead_code)]
-    pub fn to_cg(self) -> CGRect {
+    pub(crate) fn to_cg(self) -> CGRect {
         CGRect {
             origin: CGPoint {
                 x: self.x,
@@ -61,7 +61,7 @@ impl ObjcCGRect {
         }
     }
 
-    pub fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+    pub(crate) fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
         Self {
             x,
             y,
@@ -82,7 +82,7 @@ impl From<crate::platform_view::PlatformViewBounds> for ObjcCGRect {
 /// objc2-encodable mirror of `core_graphics::geometry::CGPoint`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ObjcCGPoint {
+pub(crate) struct ObjcCGPoint {
     pub x: f64,
     pub y: f64,
 }
@@ -97,7 +97,7 @@ unsafe impl RefEncode for ObjcCGPoint {
 
 impl ObjcCGPoint {
     #[allow(dead_code)]
-    pub fn to_cg(self) -> CGPoint {
+    pub(crate) fn to_cg(self) -> CGPoint {
         CGPoint {
             x: self.x,
             y: self.y,
@@ -110,7 +110,7 @@ impl ObjcCGPoint {
 /// objc2-encodable mirror of `core_graphics::geometry::CGSize`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ObjcCGSize {
+pub(crate) struct ObjcCGSize {
     pub width: f64,
     pub height: f64,
 }
@@ -125,7 +125,7 @@ unsafe impl RefEncode for ObjcCGSize {
 
 impl ObjcCGSize {
     #[allow(dead_code)]
-    pub fn to_cg(self) -> CGSize {
+    pub(crate) fn to_cg(self) -> CGSize {
         CGSize {
             width: self.width,
             height: self.height,

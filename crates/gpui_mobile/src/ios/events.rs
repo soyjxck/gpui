@@ -9,6 +9,9 @@
 use gpui::{Pixels, Point, TouchPhase, px};
 use objc2::msg_send;
 use objc2::runtime::AnyObject;
+use objc2_foundation::NSProcessInfo;
+use objc2_ui_kit::UITouch;
+use std::time::Duration;
 
 use super::cg_types::ObjcCGPoint;
 
@@ -49,7 +52,7 @@ impl From<UITouchPhase> for TouchPhase {
 }
 
 /// Convert a UITouch to a mouse position
-pub fn touch_location_in_view(touch: *mut AnyObject, view: *mut AnyObject) -> Point<Pixels> {
+pub(crate) fn touch_location_in_view(touch: *mut AnyObject, view: *mut AnyObject) -> Point<Pixels> {
     unsafe {
         let location: ObjcCGPoint = msg_send![touch, locationInView: view];
         Point::new(px(location.x as f32), px(location.y as f32))
@@ -57,9 +60,18 @@ pub fn touch_location_in_view(touch: *mut AnyObject, view: *mut AnyObject) -> Po
 }
 
 /// Get the touch phase from a UITouch
-pub fn touch_phase(touch: *mut AnyObject) -> UITouchPhase {
+pub(crate) fn touch_phase(touch: *mut AnyObject) -> UITouchPhase {
     unsafe {
         let phase: i64 = msg_send![touch, phase];
         UITouchPhase::from(phase)
     }
+}
+
+/// UIKit timestamps are seconds since boot. Convert by sample age so that
+/// contacts delivered together after a slow frame retain their spacing.
+pub(super) fn touch_sampled_at(touch: *mut AnyObject) -> Option<gpui::Instant> {
+    // SAFETY: The UIKit callback owns this UITouch for the duration of dispatch.
+    let touch = unsafe { touch.cast::<UITouch>().as_ref() }?;
+    let age = NSProcessInfo::processInfo().systemUptime() - touch.timestamp();
+    gpui::Instant::now().checked_sub(Duration::try_from_secs_f64(age.max(0.)).ok()?)
 }

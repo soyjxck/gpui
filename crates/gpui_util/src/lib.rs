@@ -1,5 +1,4 @@
-// FluentBuilder
-// pub use gpui_util::{FutureExt, Timeout, arc_cow::ArcCow};
+#![doc = include_str!("../README.md")]
 
 use std::{
     env,
@@ -15,6 +14,29 @@ use std::{
 
 pub mod arc_cow;
 pub mod collections;
+#[doc(hidden)]
+pub mod font_data_cache;
+
+/// Resolves a single helper filename beside the running executable, without
+/// searching `PATH` or checking the filesystem for the helper.
+pub fn sibling_executable(name: &str) -> anyhow::Result<std::path::PathBuf> {
+    let filename = std::path::Path::new(name);
+    anyhow::ensure!(
+        filename.file_name() == Some(filename.as_os_str()) && !name.contains('\0'),
+        "expected an executable filename, got {name:?}"
+    );
+    #[cfg(target_os = "windows")]
+    {
+        anyhow::ensure!(!name.contains(':'), "invalid executable filename {name:?}");
+        if !filename
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
+            return Ok(env::current_exe()?.with_file_name(format!("{name}.exe")));
+        }
+    }
+    Ok(env::current_exe()?.with_file_name(filename))
+}
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000_u32;
@@ -34,14 +56,20 @@ pub fn new_std_command(program: impl AsRef<OsStr>) -> std::process::Command {
 }
 
 #[cfg(target_os = "windows")]
+#[derive(Clone, Copy)]
+enum PwshChannel {
+    Stable,
+    Preview,
+}
+
+#[cfg(target_os = "windows")]
 fn find_pwsh_msix_alias(
     windows_apps_directory: &std::path::Path,
-    find_preview: bool,
+    channel: PwshChannel,
 ) -> Option<std::path::PathBuf> {
-    let executable_name = if find_preview {
-        "pwsh-preview.exe"
-    } else {
-        "pwsh.exe"
+    let executable_name = match channel {
+        PwshChannel::Stable => "pwsh.exe",
+        PwshChannel::Preview => "pwsh-preview.exe",
     };
     // A package-family executable path may not be a valid process entry point.
     let alias_path = windows_apps_directory.join(executable_name);
@@ -52,19 +80,22 @@ fn find_pwsh_msix_alias(
 pub fn get_powershell() -> Option<String> {
     use std::path::PathBuf;
 
-    fn find_pwsh_in_programfiles(find_alternate: bool, find_preview: bool) -> Option<PathBuf> {
-        #[cfg(target_pointer_width = "64")]
-        let env_var = if find_alternate {
-            "ProgramFiles(x86)"
-        } else {
-            "ProgramFiles"
-        };
+    #[derive(Clone, Copy)]
+    enum ProgramFiles {
+        Native,
+        Alternate,
+    }
 
-        #[cfg(target_pointer_width = "32")]
-        let env_var = if find_alternate {
-            "ProgramW6432"
-        } else {
-            "ProgramFiles"
+    fn find_pwsh_in_programfiles(
+        program_files: ProgramFiles,
+        channel: PwshChannel,
+    ) -> Option<PathBuf> {
+        let env_var = match program_files {
+            ProgramFiles::Native => "ProgramFiles",
+            #[cfg(target_pointer_width = "64")]
+            ProgramFiles::Alternate => "ProgramFiles(x86)",
+            #[cfg(target_pointer_width = "32")]
+            ProgramFiles::Alternate => "ProgramW6432",
         };
 
         let install_base_dir = PathBuf::from(std::env::var_os(env_var)?).join("PowerShell");
@@ -77,14 +108,15 @@ pub fn get_powershell() -> Option<String> {
                 let dir_name = entry.file_name();
                 let dir_name = dir_name.to_string_lossy();
 
-                let version = if find_preview {
-                    let dash_index = dir_name.find('-')?;
-                    if &dir_name[dash_index + 1..] != "preview" {
-                        return None;
-                    };
-                    dir_name[..dash_index].parse::<u32>().ok()?
-                } else {
-                    dir_name.parse::<u32>().ok()?
+                let version = match channel {
+                    PwshChannel::Stable => dir_name.parse::<u32>().ok()?,
+                    PwshChannel::Preview => {
+                        let dash_index = dir_name.find('-')?;
+                        if &dir_name[dash_index + 1..] != "preview" {
+                            return None;
+                        };
+                        dir_name[..dash_index].parse::<u32>().ok()?
+                    }
                 };
 
                 let exe_path = entry.path().join("pwsh.exe");
@@ -98,10 +130,10 @@ pub fn get_powershell() -> Option<String> {
             .map(|(_, path)| path)
     }
 
-    fn find_pwsh_in_msix(find_preview: bool) -> Option<PathBuf> {
+    fn find_pwsh_in_msix(channel: PwshChannel) -> Option<PathBuf> {
         let msix_app_dir =
             PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Microsoft\\WindowsApps");
-        find_pwsh_msix_alias(&msix_app_dir, find_preview)
+        find_pwsh_msix_alias(&msix_app_dir, channel)
     }
 
     fn find_pwsh_in_scoop() -> Option<PathBuf> {
@@ -128,12 +160,12 @@ pub fn get_powershell() -> Option<String> {
 
     static POWERSHELL: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
         let locations = [
-            || find_pwsh_in_programfiles(false, false),
-            || find_pwsh_in_programfiles(true, false),
-            || find_pwsh_in_msix(false),
-            || find_pwsh_in_programfiles(false, true),
-            || find_pwsh_in_msix(true),
-            || find_pwsh_in_programfiles(true, true),
+            || find_pwsh_in_programfiles(ProgramFiles::Native, PwshChannel::Stable),
+            || find_pwsh_in_programfiles(ProgramFiles::Alternate, PwshChannel::Stable),
+            || find_pwsh_in_msix(PwshChannel::Stable),
+            || find_pwsh_in_programfiles(ProgramFiles::Native, PwshChannel::Preview),
+            || find_pwsh_in_msix(PwshChannel::Preview),
+            || find_pwsh_in_programfiles(ProgramFiles::Alternate, PwshChannel::Preview),
             || find_pwsh_in_scoop(),
             || find_pwsh_in_dotnet_tools(),
             || which::which_global("pwsh.exe").ok(),
@@ -188,13 +220,20 @@ pub fn canonical_float_bits(value: f32) -> u32 {
     }
 }
 
+/// Whether the environment variable `name` turns a flag on.
+///
+/// Any value does, except an empty one, `0` and `false`.
+pub fn env_flag(name: &str) -> bool {
+    env::var_os(name).is_some_and(|value| is_flag_enabled(&value))
+}
+
+fn is_flag_enabled(value: &OsStr) -> bool {
+    !(value.is_empty() || value == "0" || value.eq_ignore_ascii_case("false"))
+}
+
 pub fn measure<R>(label: &str, f: impl FnOnce() -> R) -> R {
     static GPUI_MEASUREMENTS: OnceLock<bool> = OnceLock::new();
-    let gpui_measurements = GPUI_MEASUREMENTS.get_or_init(|| {
-        env::var("GPUI_MEASUREMENTS")
-            .map(|measurements| measurements == "1" || measurements == "true")
-            .unwrap_or(false)
-    });
+    let gpui_measurements = GPUI_MEASUREMENTS.get_or_init(|| env_flag("GPUI_MEASUREMENTS"));
 
     if *gpui_measurements {
         let start = Instant::now();
@@ -717,5 +756,20 @@ mod logging_tests {
 
     fn assert_logged(line: u32, message: &str) {
         assert_eq!(RECORDS.take(), [(Some(line), message.to_owned())]);
+    }
+}
+
+#[cfg(test)]
+mod env_flag_tests {
+    use super::is_flag_enabled;
+
+    #[test]
+    fn empty_zero_and_false_turn_a_flag_off() {
+        for value in ["1", "true", "TRUE", "yes", "00"] {
+            assert!(is_flag_enabled(value.as_ref()), "{value:?}");
+        }
+        for value in ["", "0", "false", "False"] {
+            assert!(!is_flag_enabled(value.as_ref()), "{value:?}");
+        }
     }
 }

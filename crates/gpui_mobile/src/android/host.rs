@@ -5,10 +5,8 @@
 //!
 //! The `android-activity` path in `jni.rs` spawns a fresh native thread per Activity
 //! and blocks the Java `onDestroy` until that thread stops ([`notify_destroyed`]).
-//! A recreated Activity therefore always runs on a *new* thread, while
-//! `AndroidDispatcher::new()` captured `ALooper_forThread()` of the *old* one — so
-//! GPUI's `App::new_app` trips `assert!(is_main_thread(), "must construct App on main
-//! thread")` and the screen goes black with nothing but a log line.
+//! On that path a recreated Activity gets a new dispatcher, window and GPUI
+//! application on its new thread.
 //!
 //! Here the render thread is created once and outlives every Activity. Surfaces are
 //! handed in and taken back through [`surface_created`] / [`surface_destroyed`], which
@@ -16,8 +14,7 @@
 //! (`AndroidWindow::term_window` keeps the renderer and its atlas alive, `init_window`
 //! re-attaches a new surface to it).
 //!
-//! This module is **additive**: the `android-activity` path is untouched, so both
-//! entry points can coexist while hosts migrate.
+//! Choose one entry point for the lifetime of the process.
 //!
 //! # What the host has to do
 //!
@@ -198,8 +195,7 @@ fn render_thread(launch: Launch) {
     log::info!("gpui-main: render thread started, looper={looper:p}");
     super::frame_source::install();
 
-    // The platform must be built **here**: `AndroidDispatcher::new()` captures
-    // `ALooper_forThread()`, and GPUI compares it against the calling thread forever after.
+    // The dispatcher and GPUI foreground session belong to this looper thread.
     let platform = Arc::new(AndroidPlatform::new(false));
     super::jni::set_host_platform(Arc::clone(&platform));
 

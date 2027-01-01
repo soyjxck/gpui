@@ -28,13 +28,16 @@
 //!
 //! ## GPUI integration
 //!
-//! `AndroidDispatcher` implements `gpui::PlatformDispatcher` so it can be
-//! used to construct `BackgroundExecutor` and `ForegroundExecutor` instances.
+//! A coalesced `ForegroundSession` owns local futures on the looper thread.
+//! Posting from any thread wakes the looper once per burst. Each pass through
+//! the event loop polls the turns pending at its start, then re-arms the wake.
 
 #![allow(unsafe_code)]
 
 use std::{
+    cell::RefCell,
     collections::VecDeque,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -42,23 +45,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{PlatformDispatcher, Priority, RunnableVariant};
+use gpui::{
+    Coalesced, ForegroundSession, PlatformDispatcher, Priority, RunnableVariant, ThreadPriority,
+};
 use parking_lot::Mutex;
-
-// ── NDK symbols we need ───────────────────────────────────────────────────────
-
-unsafe extern "C" {
-    /// Returns the looper associated with the calling thread, or null.
-    fn ALooper_forThread() -> *mut libc_looper_opaque;
-    /// Returns from a blocking poll on the looper; safe from any thread.
-    fn ALooper_wake(looper: *mut libc_looper_opaque);
-}
-
-// Opaque C type placeholder.
-#[repr(C)]
-struct libc_looper_opaque {
-    _priv: [u8; 0],
-}
+use rustc_hash::FxHashMap;
 
 // ── task queue ────────────────────────────────────────────────────────────────
 
@@ -122,9 +113,11 @@ struct DelayedTask {
 pub struct AndroidDispatcher {
     /// Tasks waiting to run on the main thread.
     main_queue: Mutex<VecDeque<BoxedTask>>,
-    /// Raw pointer to the main-thread `ALooper`: compared in
-    /// `is_main_thread` and woken (from any thread) by `wake_looper`.
-    looper: *mut libc_looper_opaque,
+    /// The creating thread owns the foreground session even in headless mode.
+    owner: std::thread::ThreadId,
+    /// Retained while any background task can still wake this dispatcher.
+    #[cfg(target_os = "android")]
+    looper: Option<ndk::looper::ForeignLooper>,
     /// Background thread-pool.
     pool: ThreadPool,
     /// Delayed background tasks sorted by due time.
@@ -135,14 +128,58 @@ pub struct AndroidDispatcher {
     wake_requests: std::sync::atomic::AtomicUsize,
 }
 
-// SAFETY: The `looper` pointer is only compared against `ALooper_forThread()`
-// and passed to `ALooper_wake`, which is documented as safe from any thread;
-// the looper outlives the dispatcher.  The rest of the fields are `Send`-safe
-// via `Mutex`.
-unsafe impl Send for AndroidDispatcher {}
-unsafe impl Sync for AndroidDispatcher {}
+thread_local! {
+    // AndroidPlatform is shared with JNI threads. The session and its local
+    // futures must stay on the looper thread, including when they are dropped.
+    // Each session retains its dispatcher, so the address remains unique.
+    static SESSIONS: RefCell<FxHashMap<usize, Rc<ForegroundSession<Coalesced>>>> =
+        RefCell::new(FxHashMap::default());
+}
 
 impl AndroidDispatcher {
+    pub(super) fn start_session(self: &Arc<Self>) {
+        let dispatcher = self.clone();
+        let session = ForegroundSession::with_wake(self.clone(), move || dispatcher.wake_looper());
+        SESSIONS.with_borrow_mut(|sessions| {
+            sessions.insert(Arc::as_ptr(self).addr(), Rc::new(session));
+        });
+    }
+
+    pub(super) fn session(self: &Arc<Self>) -> Rc<ForegroundSession<Coalesced>> {
+        SESSIONS.with_borrow(|sessions| {
+            sessions
+                .get(&Arc::as_ptr(self).addr())
+                .expect("foreground work belongs to the Android looper thread")
+                .clone()
+        })
+    }
+
+    pub(super) fn run_foreground_turns(self: &Arc<Self>) {
+        let session = self.session();
+        // Give input and vsync another turn before polling work posted by the
+        // current batch. A self-waking future must not starve the event loop.
+        for _ in 0..session.pending_turns() {
+            if !session.turn() {
+                break;
+            }
+        }
+        session.rearm_or_wake();
+    }
+
+    pub(super) fn close_session(self: &Arc<Self>) {
+        let key = Arc::as_ptr(self).addr();
+        let close = move || {
+            // Release the registry borrow before cancellation drops any futures.
+            let session = SESSIONS.try_with(|sessions| sessions.borrow_mut().remove(&key));
+            drop(session);
+        };
+        if self.is_main_thread() {
+            close();
+        } else {
+            self.dispatch_on_main_thread(close);
+        }
+    }
+
     /// Create a new dispatcher.
     ///
     /// Must be called on the **main thread** so that `ALooper_forThread()`
@@ -152,12 +189,10 @@ impl AndroidDispatcher {
     ///
     /// Panics if `ALooper_forThread()` returns null (i.e. not called on the
     /// main thread).
+    #[cfg(target_os = "android")]
     pub fn new() -> Arc<Self> {
-        let looper = unsafe { ALooper_forThread() };
-        assert!(
-            !looper.is_null(),
-            "AndroidDispatcher::new() must be called on the Android main thread"
-        );
+        let looper = ndk::looper::ForeignLooper::for_thread()
+            .expect("AndroidDispatcher::new() must be called on the Android main thread");
 
         let pool_threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -166,7 +201,8 @@ impl AndroidDispatcher {
 
         let dispatcher = Arc::new(Self {
             main_queue: Mutex::new(VecDeque::new()),
-            looper,
+            owner: std::thread::current().id(),
+            looper: Some(looper),
             pool: ThreadPool::new(pool_threads),
             delayed: Mutex::new(VecDeque::new()),
             shutdown: AtomicBool::new(false),
@@ -192,7 +228,9 @@ impl AndroidDispatcher {
 
         Arc::new(Self {
             main_queue: Mutex::new(VecDeque::new()),
-            looper: std::ptr::null_mut(), // no real looper in headless mode
+            owner: std::thread::current().id(),
+            #[cfg(target_os = "android")]
+            looper: None,
             pool: ThreadPool::new(pool_threads),
             delayed: Mutex::new(VecDeque::new()),
             shutdown: AtomicBool::new(false),
@@ -205,11 +243,7 @@ impl AndroidDispatcher {
 
     /// Returns `true` if the calling thread is the main/UI thread.
     pub fn is_main_thread(&self) -> bool {
-        // On Android the main thread is the one that owns the looper we
-        // registered with.  `ALooper_forThread()` returns the *same* pointer
-        // if we're on that thread, or a *different* (or null) pointer otherwise.
-        let current = unsafe { ALooper_forThread() };
-        !current.is_null() && current == self.looper
+        std::thread::current().id() == self.owner
     }
 
     /// Enqueue a task to run on the **main** (foreground) thread.
@@ -291,10 +325,9 @@ impl AndroidDispatcher {
         #[cfg(test)]
         self.wake_requests.fetch_add(1, Ordering::Relaxed);
 
-        if !self.looper.is_null() {
-            // SAFETY: `ALooper_wake` is documented as safe from any thread,
-            // and the looper outlives the dispatcher's thread.
-            unsafe { ALooper_wake(self.looper) };
+        #[cfg(target_os = "android")]
+        if let Some(looper) = &self.looper {
+            looper.wake();
         }
     }
 
@@ -364,27 +397,21 @@ impl PlatformDispatcher for AndroidDispatcher {
         }));
     }
 
-    fn dispatch_on_main_thread(&self, runnable: RunnableVariant, _priority: Priority) {
-        self.push_main_task(Box::new(move || {
-            runnable.run();
-        }));
-    }
-
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
         AndroidDispatcher::dispatch_after(self, duration, move || {
             runnable.run();
         });
     }
 
-    fn spawn_realtime(&self, f: Box<dyn FnOnce() + Send>) {
-        // Spawn a dedicated thread for realtime (audio) tasks, matching the
-        // behaviour of the Linux dispatcher.
-        std::thread::Builder::new()
-            .name("gpui-realtime".to_string())
-            .spawn(move || {
-                f();
-            })
-            .expect("failed to spawn realtime thread");
+    fn spawn_dedicated_thread(
+        &self,
+        name: String,
+        _priority: ThreadPriority,
+        body: Box<dyn FnOnce() + Send>,
+    ) -> anyhow::Result<()> {
+        // As with the background pool, Android controls scheduling priority.
+        std::thread::Builder::new().name(name).spawn(body)?;
+        Ok(())
     }
 }
 
@@ -393,27 +420,58 @@ impl PlatformDispatcher for AndroidDispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::{Arc, atomic::Ordering};
+
+    #[test]
+    fn foreground_wakes_coalesce_and_nested_work_yields_to_input() {
+        use futures::FutureExt;
+        use std::task::Poll;
+
+        let dispatcher = AndroidDispatcher::new_headless();
+        dispatcher.start_session();
+        let executor = dispatcher.session().executor();
+        let owner = std::thread::current().id();
+        let sender = executor.to_send();
+        let remote =
+            std::thread::spawn(move || sender.spawn(async { std::thread::current().id() }))
+                .join()
+                .expect("worker submitted foreground work");
+
+        let polls = Rc::new(std::cell::Cell::new(0));
+        let count = polls.clone();
+        let local = executor.spawn(std::future::poll_fn(move |cx| {
+            count.set(count.get() + 1);
+            if count.get() == 1 {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        }));
+
+        assert_eq!(dispatcher.wake_requests.load(Ordering::Relaxed), 1);
+        dispatcher.run_foreground_turns();
+        assert_eq!(remote.now_or_never(), Some(owner));
+        assert_eq!(polls.get(), 1);
+        assert!(dispatcher.session().has_pending_turns());
+        assert_eq!(dispatcher.wake_requests.load(Ordering::Relaxed), 2);
+        dispatcher.run_foreground_turns();
+        assert_eq!(local.now_or_never(), Some(()));
+        assert!(!dispatcher.session().has_pending_turns());
+        dispatcher.close_session();
+    }
 
     /// Verify that the thread-pool executes background tasks.
     #[test]
     fn background_tasks_run() {
         let pool = ThreadPool::new(2);
-        let counter = Arc::new(AtomicUsize::new(0));
-
+        let (sender, receiver) = std::sync::mpsc::channel();
         for _ in 0..10 {
-            let c = Arc::clone(&counter);
-            pool.dispatch(Box::new(move || {
-                c.fetch_add(1, Ordering::Relaxed);
-            }));
+            let sender = sender.clone();
+            pool.dispatch(Box::new(move || sender.send(()).unwrap()));
         }
-
-        // Give threads time to process.
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(counter.load(Ordering::Relaxed), 10);
+        drop(sender);
+        assert_eq!(receiver.iter().count(), 10);
     }
 
     /// Verify that delayed tasks are not dispatched before their due time.

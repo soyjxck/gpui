@@ -15,7 +15,7 @@
 //! thread and posts its events to the UI thread itself.
 //!
 //! Switching the tree off: GPUI rebuilds and pushes the whole tree on every
-//! frame while it is "active", and `accesskit_android` 0.7 never tells it to
+//! frame while it is "active", and `accesskit_android` 0.9 never tells it to
 //! stop (a client disconnecting is not reported to the view). The activity
 //! forwards `AccessibilityManager`'s enabled state instead
 //! ([`clients_changed`]): UiAutomation (`uiautomator dump`, Appium) and screen
@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 struct Shared {
     activation: Mutex<Box<dyn Fn() -> Option<TreeUpdate> + Send + 'static>>,
     deactivation: Mutex<Box<dyn Fn() + Send + 'static>>,
-    /// The adapter has asked for its initial tree. `accesskit_android` 0.7
+    /// The adapter has asked for its initial tree. `accesskit_android` 0.9
     /// stays active from then on, so GPUI is not asked again by a client
     /// connecting later: [`clients_changed`] does that.
     adapter_active: AtomicBool,
@@ -202,8 +202,8 @@ pub(crate) fn install(callbacks: A11yCallbacks) -> Option<InjectingAdapter> {
         log::warn!("a11y: no JavaVM or activity, accessibility stays off");
         return None;
     }
-    // SAFETY: both pointers come from android-activity and live as long as
-    // the process (the activity one is a JNI global reference).
+    // SAFETY: the JVM lives for the process. The registered Activity owns
+    // its JNI reference for this call on the native window thread.
     let vm = match unsafe { jni21::JavaVM::from_raw(vm_ptr as *mut jni21::sys::JavaVM) } {
         Ok(vm) => vm,
         Err(err) => {
@@ -322,7 +322,7 @@ fn describe_pending_exception(env: &mut jni21::JNIEnv) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::accesskit::{Node, NodeId, Point, Role, Tree, TreeId};
+    use gpui::accesskit::{Node, NodeId, Point, Role, TreeId, TreeInfo};
 
     /// A window root with one button, the way GPUI sends it: the root has no bounds.
     fn update(root_transform: Option<Affine>) -> TreeUpdate {
@@ -340,7 +340,7 @@ mod tests {
         });
         TreeUpdate {
             nodes: vec![(NodeId(1), root), (NodeId(2), button)],
-            tree: Some(Tree::new(NodeId(1))),
+            tree: Some(TreeInfo::new(NodeId(1))),
             tree_id: TreeId::ROOT,
             focus: NodeId(1),
         }

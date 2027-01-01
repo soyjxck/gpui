@@ -50,7 +50,7 @@ struct ImageContainer {
 }
 
 impl ImageContainer {
-    pub fn new(text: impl Into<SharedString>, src: impl Into<ImageSource>) -> Self {
+    fn new(text: impl Into<SharedString>, src: impl Into<ImageSource>) -> Self {
         Self {
             text: text.into(),
             src: src.into(),
@@ -171,11 +171,7 @@ fn run_example() {
         cx.activate(true);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-        cx.set_menus(vec![Menu {
-            name: "Image".into(),
-            items: vec![MenuItem::action("Quit", Quit)],
-            disabled: false,
-        }]);
+        cx.set_menus([Menu::new("Image").items([MenuItem::action("Quit", Quit)])]);
 
         let window_options = WindowOptions {
             titlebar: Some(TitlebarOptions {

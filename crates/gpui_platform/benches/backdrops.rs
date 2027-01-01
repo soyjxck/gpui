@@ -111,7 +111,11 @@ fn main() -> Result<()> {
             std::fs::create_dir_all(&dir)?;
             for frame in [0, FRAMES - 1] {
                 let pixels = renderer.render_scene_to_image(&scenes[frame], viewport)?;
-                std::fs::write(dir.join(format!("{case}-{frame}.rgba")), pixels.as_raw())?;
+                let mut rgba = pixels.into_bytes();
+                for pixel in rgba.chunks_exact_mut(4) {
+                    pixel.swap(0, 2);
+                }
+                std::fs::write(dir.join(format!("{case}-{frame}.rgba")), rgba)?;
             }
         }
     }

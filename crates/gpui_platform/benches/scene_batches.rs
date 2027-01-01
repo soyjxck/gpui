@@ -93,7 +93,7 @@ fn mixed(glass: bool) -> Scene {
         });
         scene.insert_primitive(Underline {
             order: 0,
-            pad: 0,
+            wave_thickness: Px(1.),
             bounds,
             content_mask,
             color: Default::default(),

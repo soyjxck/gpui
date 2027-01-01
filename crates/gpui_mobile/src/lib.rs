@@ -83,6 +83,10 @@ pub(crate) mod frame_demand;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) mod frame_pacer;
 pub mod momentum;
+#[allow(
+    unreachable_pub,
+    reason = "Keep the upstream service packages intact. Their private Android and iOS modules use pub for functions called by each package's shared API."
+)]
 pub mod packages;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) mod pinch;
@@ -422,6 +426,11 @@ pub mod ios;
 
 #[cfg(target_os = "android")]
 pub mod android;
+
+// Exercise the headless looper and foreground scheduling in host CI as well.
+#[cfg(all(test, not(any(target_os = "android", target_family = "wasm"))))]
+#[path = "android/dispatcher.rs"]
+pub mod android_dispatcher;
 
 // ── public re-exports ────────────────────────────────────────────────────────
 

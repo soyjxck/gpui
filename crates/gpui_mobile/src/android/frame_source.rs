@@ -76,7 +76,10 @@ thread_local! {
 }
 
 /// The loop thread's `ALooper`, for [`wake`] from other threads.
-static MAIN_LOOPER: AtomicPtr<ndk_sys::ALooper> = AtomicPtr::new(ptr::null_mut());
+/// A NativeActivity can be recreated with a different native thread while the
+/// vsync thread remains alive. Keep a retained looper until each wake finishes.
+static MAIN_LOOPER: parking_lot::Mutex<Option<ndk::looper::ForeignLooper>> =
+    parking_lot::Mutex::new(None);
 
 /// The vsync thread's `ALooper`; null while it has no choreographer.
 static VSYNC_LOOPER: AtomicPtr<ndk_sys::ALooper> = AtomicPtr::new(ptr::null_mut());
@@ -99,9 +102,7 @@ static OFF_THREAD_DEMAND: AtomicBool = AtomicBool::new(false);
 /// (`android-activity`'s native thread, or the host render thread after
 /// `ALooper_prepare`). Idempotent; spawns the vsync thread on first use.
 pub(crate) fn install() {
-    // SAFETY: plain query of the calling thread's looper.
-    let looper = unsafe { ndk_sys::ALooper_forThread() };
-    MAIN_LOOPER.store(looper, Ordering::Release);
+    *MAIN_LOOPER.lock() = ndk::looper::ForeignLooper::for_thread();
 
     let has_choreographer = *VSYNC_THREAD.get_or_init(spawn_vsync_thread);
     let interval = refresh_interval();
@@ -213,7 +214,7 @@ unsafe extern "C" fn on_vsync(
         *slot = Some(now);
     }
     FRAME_DUE.store(true, Ordering::Release);
-    wake_looper(&MAIN_LOOPER);
+    wake();
 }
 
 fn wake_looper(looper: &AtomicPtr<ndk_sys::ALooper>) {
@@ -290,5 +291,15 @@ pub(crate) fn poll_timeout(next_delayed_task: Option<Instant>, can_draw: bool) -
 /// the looper's file descriptors (`TEXT_INPUT_DIRTY`, [`schedule_frame`]
 /// from another thread). A no-op before [`install`].
 pub(crate) fn wake() {
-    wake_looper(&MAIN_LOOPER);
+    if let Some(looper) = MAIN_LOOPER.lock().as_ref() {
+        looper.wake();
+    }
+}
+
+/// Detach the outgoing NativeActivity from the process-wide vsync source.
+pub(crate) fn uninstall() {
+    MAIN_LOOPER.lock().take();
+    PACER.with_borrow_mut(|slot| *slot = None);
+    FRAME_DUE.store(false, Ordering::Release);
+    OFF_THREAD_DEMAND.store(false, Ordering::Release);
 }

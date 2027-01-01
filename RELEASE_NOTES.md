@@ -1,69 +1,9 @@
 # Release Notes
 
-This file records changes that affect applications using GPUI's published
-crates. Each release's notes are copied from here into the
-[GitHub release](https://github.com/zed-industries/gpui/releases).
-
-## Adding an entry
-
-Add an entry under **Unreleased** in the same pull request as any change that
-an application using GPUI could notice:
-
-- Public API additions, removals, and signature changes.
-- Behavior changes, including on a single platform or display backend.
-- Bug fixes that applications could observe.
-- New platform support, or changes to system requirements or dependencies.
-
-Changes to CI, tests, examples, internal refactoring, and documentation don't
-need an entry.
-
-Write one line per change, prefixed with the main crate, in the section that
-fits:
-
-- **Breaking changes**: anything that can stop existing code from compiling or
-  change its behavior. Say how to migrate.
-- **Added**: new APIs and features.
-- **Changed**: other changes to existing behavior.
-- **Fixed**: bug fixes.
-
-```markdown
-- gpui_platform_windows: Apply mouse wheel setting changes without restarting the app. ([#123](https://github.com/zed-industries/gpui/pull/123))
-```
-
-Link the pull request once it's open. When a release is cut, the maintainer
-renames **Unreleased** to the version and date, and starts a new empty
-**Unreleased** section above it.
+Read [upcoming and published changes](https://gpui.rs/docs/reference/release-notes/)
+and the [Migration Guide](https://gpui.rs/docs/reference/migrations/) on gpui.rs.
+The website inserts pending entries from [release_notes/](./release_notes/)
+under **Unreleased**. [Add a fragment](./release_notes/README.md) instead of
+editing this file or the guide.
 
 ## Unreleased
-
-### Breaking changes
-
-- gpui_platform: Rename the platform backend and renderer crates: `gpui_macos`, `gpui_windows`, `gpui_linux`, `gpui_ios`, `gpui_web` and `gpui_apple` are now `gpui_platform_macos`, `gpui_platform_windows`, `gpui_platform_linux`, `gpui_platform_ios`, `gpui_platform_web` and `gpui_platform_apple`; `gpui_wgpu` and `gpui_d3d11` are now `gpui_renderer_wgpu` and `gpui_renderer_d3d11`; and `scheduler` is now `gpui_scheduler`. Update dependencies and `use` paths that name these crates directly. ([#284](https://github.com/zed-industries/gpui/pull/284))
-- gpui: Update exhaustive matches for `Primitive::Backdrop(Rc<Backdrop>)` and `PrimitiveBatch::Backdrops`. Pass a `Backdrop` directly to `Scene::insert_primitive` to wrap it. Custom renderers must sample the scene drawn so far for each panel. In full `Style` and `StyleRefinement` literals, set `backdrop_refraction` and `liquid_glass` to `None` to keep the existing appearance.
-
-### Added
-
-- gpui_platform: Start an Android NativeActivity with `android_application` and the bundled GPUI Mobile adapter. An alternative iOS wgpu host is available through `gpui-mobile`.
-- gpui: Use `Scene::opaque_quad_prefix_len` to find quads eligible for the opaque pass before the first backdrop.
-- gpui: Refract the live scene behind rounded panels with `Styled::backdrop_refraction` or `Window::paint_backdrop`.
-- gpui: Add curved bevels, highlights and adaptive blur with `Styled::liquid_glass`. Merge up to four rounded shapes per surface with `Window::paint_liquid_glass`.
-- gpui: Tune springs with `SpringConfig::from_response` or use the `PRESS` and `SMOOTH` presets adapted from Mohammad Amara’s rust-glass.
-
-### Changed
-
-- gpui: Reuse text paint settings within each run, cache absolute bounds on layout nodes and avoid cloning recorded primitives when filling draw batches.
-- gpui_renderer_wgpu: Compile render pipelines on first use and skip redundant draws of opaque rectangles. The first frame using a new effect may now incur its pipeline compilation cost.
-- gpui: Reduce allocations when measuring and painting plain text, especially in scrolling lists.
-- gpui_renderer_wgpu: Reuse instance bind groups across frames and skip redundant writes of unchanged viewport and gamma uniforms.
-- gpui: Record layer boundaries during painting to reduce CPU work when replaying scenes with glass panels and native views.
-- gpui_platform_ios: Pause the scene display link while idle and resume on redraw or foreground entry.
-- gpui-mobile: Reduce per-event work when tracking touches during scrolling and pinch gestures.
-- gpui: Select the next draw batch in a single scan. Metal, Direct3D 11 and wgpu now skip occluded pixels behind the first backdrop.
-- gpui_platform_apple: Size temporary glass textures to the sampled area and render independent adjacent panels in one pass.
-
-### Fixed
-
-- gpui_renderer_wgpu: Avoid a startup crash in the Android emulator's ranchu Vulkan driver by disabling debug labels there while keeping validation enabled.
-- gpui: `#[gpui::bench]`, `bench_group!`, and `bench_main!` reach Criterion through gpui, so a benchmark crate no longer needs its own `criterion` dependency to use them. ([#286](https://github.com/zed-industries/gpui/pull/286))
-- gpui: `actions!` and the code generated by gpui's derive and attribute macros name gpui by absolute path, so a local item called `gpui` no longer breaks them. ([#286](https://github.com/zed-industries/gpui/pull/286))
-- gpui_util: `debug_panic!` no longer requires the calling crate to depend on `log`. ([#286](https://github.com/zed-industries/gpui/pull/286))

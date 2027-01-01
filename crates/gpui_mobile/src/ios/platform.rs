@@ -12,14 +12,17 @@ use super::{IosDispatcher, IosDisplay, IosWindow};
 use anyhow::anyhow;
 use futures::channel::oneshot;
 use gpui::{
-    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
-    DummyKeyboardMapper, ForegroundExecutor, Keymap, Menu, MenuItem, OperatingSystem,
-    PathPromptOptions, Platform, PlatformDisplay, PlatformInfo, PlatformKeyboardLayout,
-    PlatformKeyboardMapper, PlatformTarget, PlatformTextSystem, PlatformWindow, Result, Task,
-    ThermalState, WindowAppearance, WindowParams,
+    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, ClipboardKind,
+    CursorStyle, DummyKeyboardMapper, ForegroundExecutor, Keymap, Menu, MenuCommandState, MenuItem,
+    OperatingSystem, PathPromptOptions, Platform, PlatformDisplay, PlatformInfo,
+    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTarget, PlatformTextSystem,
+    PlatformWindow, Result, Task, ThermalState, WindowAppearance, WindowParams,
 };
+use gpui_platform_apple::AppleActivity;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
+use objc2_foundation::NSString;
+use objc2_ui_kit::UIPasteboard;
 use parking_lot::Mutex;
 use std::{
     path::{Path, PathBuf},
@@ -30,8 +33,7 @@ use std::{
 pub struct IosPlatform(Mutex<IosPlatformState>);
 
 pub(crate) struct IosPlatformState {
-    background_executor: BackgroundExecutor,
-    foreground_executor: ForegroundExecutor,
+    dispatcher: IosDispatcher,
     text_system: Arc<dyn PlatformTextSystem>,
     finish_launching: Option<Box<dyn FnOnce()>>,
     quit_callback: Option<Box<dyn FnMut() -> bool>>,
@@ -46,14 +48,15 @@ impl Default for IosPlatform {
 }
 
 impl IosPlatform {
-    pub fn new() -> Self {
-        let dispatcher = Arc::new(IosDispatcher);
+    pub(super) fn dispatcher(&self) -> IosDispatcher {
+        self.0.lock().dispatcher.clone()
+    }
 
+    pub fn new() -> Self {
         let text_system: Arc<dyn PlatformTextSystem> = Arc::new(super::IosTextSystem::new());
 
         Self(Mutex::new(IosPlatformState {
-            background_executor: BackgroundExecutor::new(dispatcher.clone()),
-            foreground_executor: ForegroundExecutor::new(dispatcher),
+            dispatcher: IosDispatcher::new(),
             text_system,
             finish_launching: None,
             quit_callback: None,
@@ -89,11 +92,11 @@ impl Platform for IosPlatform {
     }
 
     fn background_executor(&self) -> BackgroundExecutor {
-        self.0.lock().background_executor.clone()
+        self.foreground_executor().background_executor()
     }
 
     fn foreground_executor(&self) -> ForegroundExecutor {
-        self.0.lock().foreground_executor.clone()
+        self.0.lock().dispatcher.executor()
     }
 
     fn text_system(&self) -> Arc<dyn PlatformTextSystem> {
@@ -125,6 +128,11 @@ impl Platform for IosPlatform {
         log::info!("GPUI iOS: Platform::run() completed, waiting for app delegate callback");
     }
 
+    fn quits_after_last_window_by_default(&self) -> bool {
+        // UIKit owns the app lifecycle even when there are no open scenes.
+        false
+    }
+
     fn quit(&self) {
         // iOS apps cannot programmatically quit - they can only be terminated by the user
         // or the system. We can suspend to background though.
@@ -138,18 +146,6 @@ impl Platform for IosPlatform {
 
     fn activate(&self, _ignoring_other_apps: bool) {
         // iOS handles app activation automatically
-    }
-
-    fn hide(&self) {
-        // iOS apps cannot hide themselves
-    }
-
-    fn hide_other_apps(&self) {
-        // Not applicable on iOS
-    }
-
-    fn unhide_other_apps(&self) {
-        // Not applicable on iOS
     }
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
@@ -288,7 +284,10 @@ impl Platform for IosPlatform {
         // Not applicable on iOS
     }
 
-    fn on_validate_app_menu_command(&self, _callback: Box<dyn FnMut(&dyn Action) -> bool>) {
+    fn on_validate_app_menu_command(
+        &self,
+        _callback: Box<dyn FnMut(&dyn Action) -> Option<MenuCommandState>>,
+    ) {
         // Not applicable on iOS
     }
 
@@ -318,31 +317,21 @@ impl Platform for IosPlatform {
         true // iOS always auto-hides scrollbars
     }
 
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        unsafe {
-            let pasteboard: *mut AnyObject = msg_send![class!(UIPasteboard), generalPasteboard];
-            if let Some(text) = item.text() {
-                let ns_string: *mut AnyObject =
-                    msg_send![class!(NSString), stringWithUTF8String: text.as_ptr()];
-                let _: () = msg_send![pasteboard, setString: ns_string];
-            }
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        let ClipboardKind::Standard = kind;
+        if let Some(text) = item.text() {
+            let pasteboard = UIPasteboard::generalPasteboard();
+            // SAFETY: GPUI invokes this platform on the UIKit main thread.
+            unsafe { pasteboard.setString(Some(&NSString::from_str(&text))) };
         }
     }
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        unsafe {
-            let pasteboard: *mut AnyObject = msg_send![class!(UIPasteboard), generalPasteboard];
-            let string: *mut AnyObject = msg_send![pasteboard, string];
-            if string.is_null() {
-                return None;
-            }
-            let utf8: *const i8 = msg_send![string, UTF8String];
-            if utf8.is_null() {
-                return None;
-            }
-            let text = std::ffi::CStr::from_ptr(utf8).to_str().ok()?;
-            Some(ClipboardItem::new_string(text.to_string()))
-        }
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        let ClipboardKind::Standard = kind;
+        let pasteboard = UIPasteboard::generalPasteboard();
+        // SAFETY: Access to this nonatomic property stays on the main thread.
+        let text = unsafe { pasteboard.string() }?;
+        Some(ClipboardItem::new_string(text.to_string()))
     }
 
     fn write_credentials(&self, _url: &str, _username: &str, _password: &[u8]) -> Task<Result<()>> {
@@ -372,6 +361,10 @@ impl Platform for IosPlatform {
         self.0.lock().thermal_state_callback = Some(callback);
         // In a full implementation, we would register for
         // NSProcessInfoThermalStateDidChangeNotification
+    }
+
+    fn prevent_app_nap(&self, reason: &str) -> ActivityGuard {
+        AppleActivity::prevent_app_nap(reason)
     }
 
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {

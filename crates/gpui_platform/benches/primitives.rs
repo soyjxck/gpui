@@ -7,14 +7,17 @@
 //! patterns isolate the geometry that decides an ordering structure's best and worst
 //! cases, such as many primitives overlapping one another (`overlap`, `nested`) or sharing
 //! one axis (`stripes`), so a change in `random` can be traced to the shape that caused it.
+//! `editor` instead puts text runs over row backgrounds, selections and diagnostics
+//! and paints an overlapping completion menu last. Counts refer to input records;
+//! a single text record expands to multiple glyphs.
 
 use std::{fmt, rc::Rc, time::Duration};
 
 use gpui::{
     App, AtlasTextureId, AtlasTextureKind, AtlasTile, Background, BenchAppContext, Bounds,
-    BoxShadow, ContentMask, Context, Corners, DevicePixels, Hsla, IntoElement, PaintedPath, Path,
-    PathBuilder, Pixels, Render, Scene, SharedString, Styled, TextAlign, TextRun, TileId,
-    TransformationMatrix, UnderlineStyle, Window, canvas, fill, hsla, point,
+    BoxShadow, ContentMask, Context, Corners, DevicePixels, Edges, Hsla, IntoElement, PaintedPath,
+    ParentElement as _, Path, PathBuilder, Pixels, Render, Scene, SharedString, Styled, TextAlign,
+    TextRun, TileId, TransformationMatrix, UnderlineStyle, Window, canvas, div, fill, hsla, point,
     private::rand::{Rng as _, SeedableRng as _, rngs::StdRng},
     px, size,
 };
@@ -27,6 +30,7 @@ enum Pattern {
     Nested,
     Clusters,
     Overlay,
+    Editor,
     Random { seed: u64 },
 }
 
@@ -44,6 +48,7 @@ impl fmt::Display for Case {
             Pattern::Nested => "nested",
             Pattern::Clusters => "clusters",
             Pattern::Overlay => "overlay",
+            Pattern::Editor => "editor",
             Pattern::Random { seed } => {
                 return write!(formatter, "random-{}-seed-{seed}", self.count);
             }
@@ -68,6 +73,7 @@ fn cases() -> Vec<Case> {
                     Pattern::Nested,
                     Pattern::Clusters,
                     Pattern::Overlay,
+                    Pattern::Editor,
                 ])
                 .map(move |pattern| Case { pattern, count })
                 .collect::<Vec<_>>()
@@ -145,7 +151,120 @@ fn triangle(bounds: Bounds<Pixels>) -> Option<Path> {
     path.build().ok()
 }
 
+// Completion list, documentation, then a tooltip over the documentation.
+fn overlay_count(count: usize) -> usize {
+    match count {
+        256 => 1,
+        1024 => 2,
+        4096 => 3,
+        _ => unreachable!(),
+    }
+}
+
+fn editor_rectangles(count: usize, extent: f32) -> Rc<[Rectangle]> {
+    let mut output = Vec::with_capacity(count);
+    let mut push = |x: f32, y: f32, width: f32, height: f32, rgb, kind| {
+        let color = Hsla::from(gpui::rgb(rgb));
+        output.push(Rectangle {
+            bounds: Bounds::new(point(px(x + 32.), px(y + 32.)), size(px(width), px(height))),
+            background: color.into(),
+            color,
+            kind,
+        });
+    };
+    let rows = 32;
+    let line = extent / rows as f32;
+    // Scale text density rather than repeating the whole frame on top of itself.
+    let overlays = overlay_count(count);
+    let text_budget = count - rows * 2 - 16 - overlays * 16;
+    for row in 0..rows {
+        let runs = text_budget / rows + usize::from(row < text_budget % rows);
+        let y = row as f32 * line;
+        push(
+            0.,
+            y,
+            extent,
+            line,
+            if row == 7 { 0x354465 } else { 0x21252b },
+            Kind::Quad,
+        );
+        push(
+            4.,
+            y,
+            24.,
+            line,
+            0x798392,
+            Kind::Text(format!("{row:02}").into()),
+        );
+        let text_runs = runs.min(32);
+        let width = (extent - 48.) / text_runs as f32;
+        // The largest case also models a minimap: many small highlight blocks
+        // above the row background, without overprinting extra glyphs.
+        for block in 0..runs - text_runs {
+            let x = 36. + (block % 31) as f32 * 12.;
+            push(
+                x,
+                y + 1. + (block / 31) as f32 * 4.,
+                9.,
+                2.,
+                0x343945,
+                Kind::Quad,
+            );
+        }
+        for run in 0..text_runs {
+            let x = 36. + run as f32 * width;
+            let (token, color) = match (row + run) % 4 {
+                0 => ("let", 0xc678dd),
+                1 => ("item", 0xd5dce7),
+                2 => ("=", 0x56b6c2),
+                _ => ("42;", 0xd19a66),
+            };
+            let len = ((width / 8.).floor() as usize).clamp(1, token.len());
+            push(
+                x,
+                y,
+                width,
+                12.,
+                color,
+                Kind::Text(token[..len].to_owned().into()),
+            );
+        }
+        if row < rows / 2 {
+            push(36., y + line - 2., 54., 1., 0xed727c, Kind::Underline);
+        }
+    }
+    for (layer, label) in ["completion_item", "Documentation", "Go to definition"]
+        .into_iter()
+        .take(overlays)
+        .enumerate()
+    {
+        // Each shadow crosses text in the preceding layer. This forces a new
+        // ordering boundary rather than just adding more glyphs to one batch.
+        let left = 64. + layer as f32 * 84.;
+        let top = 72. + layer as f32 * 48.;
+        push(left, top, 220., 160., 0x151619, Kind::Shadow);
+        push(left, top, 220., 160., 0x343945, Kind::Quad);
+        for row in 0..7 {
+            let y = top + 4. + row as f32 * 21.;
+            push(
+                left + 4.,
+                y,
+                212.,
+                21.,
+                if row == 2 { 0x415b80 } else { 0x343945 },
+                Kind::Quad,
+            );
+            push(left + 14., y, 180., 14., 0xe2e7eb, Kind::Text(label.into()));
+        }
+    }
+    assert_eq!(output.len(), count);
+    output.into()
+}
+
 fn rectangles(case: &Case, extent: f32) -> Rc<[Rectangle]> {
+    if let Pattern::Editor = case.pattern {
+        return editor_rectangles(case.count, extent);
+    }
     if let Pattern::Random { seed } = case.pattern {
         return random_rectangles(seed, case.count, extent);
     }
@@ -184,6 +303,7 @@ fn rectangles(case: &Case, extent: f32) -> Rc<[Rectangle]> {
                 Pattern::Overlay if index % 64 == 0 => {
                     Bounds::new(point(px(32.), px(32.)), size(px(extent), px(extent)))
                 }
+                Pattern::Editor => unreachable!(),
                 Pattern::Overlay | Pattern::Random { .. } => {
                     Bounds::new(grid_origin, size(px(cell * 0.4), px(cell * 0.4)))
                 }
@@ -258,16 +378,15 @@ fn paint(rectangle: &Rectangle, window: &mut Window, cx: &mut App) {
             let line = window
                 .text_system()
                 .shape_line(text.clone(), font_size, &[run], None);
-            if let Err(error) = line.paint(
+            line.paint(
                 rectangle.bounds.origin,
                 font_size,
                 TextAlign::Left,
                 None,
                 window,
                 cx,
-            ) {
-                eprintln!("failed to paint text: {error}");
-            }
+            )
+            .expect("benchmark text must paint");
         }
     }
 }
@@ -330,7 +449,7 @@ fn insert_primitives(scene: &mut Scene, rectangles: &[Rectangle]) {
             }),
             Kind::Underline => scene.insert_primitive(gpui::Underline {
                 order: 0,
-                pad: 0,
+                wave_thickness: gpui::ScaledPixels(0.),
                 bounds,
                 content_mask,
                 color: rectangle.color,
@@ -394,14 +513,61 @@ fn scene_ordering(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) 
             });
         });
         report.print("  ");
-        if std::env::var("GPUI_BENCH_SCENE_STATS").as_deref() == Ok("1")
-            && let Some((_, scene)) = &fixture
-        {
-            eprintln!(
-                "scene stats Primitives/scene/{case}: batches={}",
-                scene.batches().count()
-            );
+        if let Some((_, scene)) = &fixture {
+            scene.report_scene_stats(format_args!("Primitives/scene/{case}"));
         }
+    }
+    group.finish();
+}
+
+// Like line painting, give each row a single layer. Keep glyphs on one atlas
+// texture so sorting doesn't obscure the cost of recording and replaying them.
+fn insert_lines(scene: &mut Scene, lines: usize) {
+    let content_mask = scene_content_mask().scale(1.);
+    for row in 0..lines {
+        scene.push_layer();
+        for column in 0..80 {
+            let mut tile = glyph_tile(row * 80 + column);
+            tile.texture_id.index = 0;
+            scene.insert_primitive(gpui::MonochromeSprite {
+                order: 0,
+                animation: gpui::SpriteAnimationId::NONE,
+                tile,
+                bounds: Bounds::new(
+                    point(px(column as f32 * 8.), px(row as f32 * 16.)),
+                    size(px(8.), px(15.)),
+                )
+                .scale(1.),
+                content_mask,
+                color: Hsla::default(),
+                transformation: TransformationMatrix::unit(),
+            });
+        }
+        scene.pop_layer();
+    }
+}
+
+fn text_lines(criterion: &mut criterion::Criterion<gpui::BenchMeasurement>) {
+    let mut group = criterion.benchmark_group("Primitives/lines");
+    for lines in [4, 32, 64] {
+        let report = bench_metrics::MetricReport::new();
+        group.bench_function(format!("record-{lines}"), |bencher| {
+            let mut scene = Scene::default();
+            let mut build = || {
+                scene.clear();
+                insert_lines(&mut scene, lines);
+                scene.finish();
+                std::hint::black_box(&scene);
+            };
+            build(); // Warm the reusable frame buffers.
+            report.iter(bencher, build);
+            assert_eq!(scene.monochrome_sprites.len(), lines * 80);
+            for (index, sprite) in scene.monochrome_sprites.iter().enumerate() {
+                assert_eq!(sprite.tile.tile_id, TileId(index as u32));
+                assert_eq!(sprite.order, 1);
+            }
+        });
+        report.print("  ");
     }
     group.finish();
 }
@@ -421,12 +587,287 @@ fn paint_rectangles(case: &Case, cx: &mut BenchAppContext) {
     cx.run_until_idle();
     cx.bench_renderer(root, |_, _, cx| cx.notify());
     window.update(|window, _| {
-        if std::env::var("GPUI_BENCH_SCENE_STATS").as_deref() == Ok("1") {
-            eprintln!(
-                "scene stats Primitives/paint/{case}: batches={}",
-                window.rendered_scene().batches().count(),
+        if matches!(case.pattern, Pattern::Editor) {
+            let scene = window.rendered_scene();
+            let counts = scene.primitive_counts();
+            assert!(
+                counts.shadows == overlay_count(case.count)
+                    && counts.underlines == 16
+                    && counts.monochrome_sprites + counts.subpixel_sprites > 100,
+                "incomplete editor frame: {counts:?}"
+            );
+            // Each popup must cover text drawn since the previous shadow,
+            // including the first popup over the editor. Don't fix a batch count.
+            assert!(
+                scene.shadows.windows(2).all(|pair| {
+                    pair[0].shape_bounds.intersects(&pair[1].shape_bounds)
+                        && pair[0].order < pair[1].order
+                }),
+                "editor overlays must overlap across draw orders"
+            );
+            let mut previous = None;
+            for shadow in &scene.shadows {
+                let covers = |order, bounds| {
+                    previous.is_none_or(|lower| order >= lower)
+                        && order < shadow.order
+                        && shadow.shape_bounds.intersects(bounds)
+                };
+                assert!(
+                    scene
+                        .monochrome_sprites
+                        .iter()
+                        .any(|s| covers(s.order, &s.bounds))
+                        || scene
+                            .subpixel_sprites
+                            .iter()
+                            .any(|s| covers(s.order, &s.bounds)),
+                    "{case}: overlay at order {} does not cover preceding text",
+                    shadow.order
+                );
+                previous = Some(shadow.order);
+            }
+        }
+        window
+            .rendered_scene()
+            .report_scene_stats(format_args!("Primitives/paint/{case}"));
+    });
+    window.update(|window, _| window.remove_window());
+    cx.run_until_idle();
+}
+
+/// Many small quads, such as the markers on a map. Lengths are in device pixels, and
+/// `pitch` is the distance from one marker to the next.
+#[derive(Clone, Copy)]
+struct MarkerGrid {
+    count: usize,
+    side: usize,
+    pitch: usize,
+    radius: f32,
+    border: f32,
+}
+
+impl fmt::Display for MarkerGrid {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{}px-r{}-b{}-every{}px-{}",
+            self.side, self.radius, self.border, self.pitch, self.count
+        )
+    }
+}
+
+fn marker_grids() -> Vec<MarkerGrid> {
+    // A dotted canvas at 2x scale. Even a 3 px circle has a nonempty interior.
+    let mut cases = vec![MarkerGrid {
+        count: 3_000,
+        side: 3,
+        pitch: 40,
+        radius: 1.5,
+        border: 0.,
+    }];
+    for (side, count) in [
+        (8, 10_000),
+        (16, 2_000),
+        (24, 2_000),
+        (32, 2_000),
+        (48, 2_000),
+    ] {
+        for (radius, border) in [(0., 0.), (3., 0.), (0., 1.), (3., 1.)] {
+            cases.push(MarkerGrid {
+                count,
+                side,
+                pitch: side + 2,
+                radius,
+                border,
+            });
+        }
+    }
+    // The last size kept whole and the first one split, then markers that overlap,
+    // where a split marker's interior also hides what's under it.
+    for (side, pitch) in [(37, 39), (38, 40), (24, 12), (37, 18), (38, 19), (48, 24)] {
+        cases.push(MarkerGrid {
+            count: 2_000,
+            side,
+            pitch,
+            radius: 3.,
+            border: 1.,
+        });
+    }
+    cases
+}
+
+impl Render for MarkerGrid {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let grid = *self;
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let scale = window.scale_factor();
+                let side = px(grid.side as f32 / scale);
+                let pitch = grid.pitch as f32 / scale;
+                for index in 0..grid.count {
+                    let x = px((index % 100) as f32 * pitch);
+                    let y = px((index / 100) as f32 * pitch);
+                    let bounds = Bounds::new(point(x, y), size(side, side));
+                    window.paint_quad(
+                        fill(bounds, gpui::red())
+                            .corner_radii(px(grid.radius / scale))
+                            .border_widths(px(grid.border / scale))
+                            .border_color(gpui::blue()),
+                    );
+                }
+            },
+        )
+        .size_full()
+    }
+}
+
+#[gpui::bench(inputs = marker_grids(), input_name = "case", group = "Primitives/markers", fps = 120)]
+fn paint_markers(case: &MarkerGrid, cx: &mut BenchAppContext) {
+    let mut window = cx.add_empty_window();
+    let scale = window.update(|window, _| window.scale_factor());
+    let pitch = case.pitch;
+    let width = px((100 * pitch + case.side) as f32 / scale);
+    let height = px((case.count.div_ceil(100) * pitch + case.side) as f32 / scale);
+    window.simulate_resize(size(width, height));
+    let grid = *case;
+    let root = window.update(|window, cx| window.replace_root(cx, |_, _| grid));
+    cx.run_until_idle();
+    window.update(|window, _| window.refresh());
+    cx.run_until_idle();
+    cx.bench_renderer(root, |_, _, cx| cx.notify());
+    window.update(|window, _| {
+        // A whole marker and its strips share the same bounds. The clipped
+        // pieces must tile each marker exactly once on either revision.
+        let scene = window.rendered_scene();
+        let mut markers = vec![Vec::new(); case.count];
+        for (index, quad) in scene.quads.iter().enumerate() {
+            if quad.bounds.size.width.0 != case.side as f32
+                || quad.bounds.size.height.0 != case.side as f32
+            {
+                continue;
+            }
+            let x = quad.bounds.origin.x.0 as usize;
+            let y = quad.bounds.origin.y.0 as usize;
+            assert_eq!((x % pitch, y % pitch), (0, 0));
+            assert!(x / pitch < 100);
+            let clip = quad.bounds.intersect(&quad.content_mask.bounds);
+            assert!(!clip.is_empty());
+            markers[(y / pitch) * 100 + x / pitch].push((index, clip));
+        }
+        for (i, pieces) in markers.iter().enumerate() {
+            assert!(matches!(pieces.len(), 1 | 5), "{case} marker {i}");
+            let mut area = 0.;
+            for (j, (index, clip)) in pieces.iter().enumerate() {
+                assert!(pieces[..j].iter().all(|(_, other)| !clip.intersects(other)));
+                area += clip.size.width.0 * clip.size.height.0;
+
+                // Check paint order where the right or lower neighbor overlaps.
+                if pitch < case.side {
+                    for next in [i + 1, i + 100].into_iter().filter_map(|n| markers.get(n)) {
+                        for (later, other) in next {
+                            assert!(!clip.intersects(other) || index < later);
+                        }
+                    }
+                }
+            }
+            assert!(
+                (area - (case.side * case.side) as f32).abs() < 0.001,
+                "{case} marker {i}"
             );
         }
+        scene.report_scene_stats(format_args!("Primitives/markers/{case}"));
+    });
+    window.update(|window, _| window.remove_window());
+    cx.run_until_idle();
+}
+
+/// Small elements with a background, a border and a glyph, such as keycaps. Unlike a
+/// marker, an element paints its border over its content, as a separate hollow quad.
+/// `side` is in device pixels.
+#[derive(Clone, Copy)]
+struct BorderedElements {
+    count: usize,
+    side: usize,
+}
+
+impl BorderedElements {
+    const COLUMNS: usize = 40;
+
+    fn pitch(self) -> usize {
+        self.side + 8
+    }
+}
+
+impl fmt::Display for BorderedElements {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}px-{}", self.side, self.count)
+    }
+}
+
+impl Render for BorderedElements {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let elements = *self;
+        let scale = window.scale_factor();
+        let device = move |length: usize| px(length as f32 / scale);
+        div()
+            .size_full()
+            .children((0..elements.count).map(move |index| {
+                div()
+                    .absolute()
+                    .left(device(index % Self::COLUMNS * elements.pitch()))
+                    .top(device(index / Self::COLUMNS * elements.pitch()))
+                    .size(device(elements.side))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(device(4))
+                    .border(device(1))
+                    .border_color(gpui::blue())
+                    .bg(gpui::green())
+                    .text_size(device(12))
+                    .line_height(device(14))
+                    .child("K")
+            }))
+    }
+}
+
+// The smaller elements keep their quads whole and the larger ones split them.
+#[gpui::bench(
+    inputs = [24, 48].map(|side| BorderedElements { count: 1_000, side }),
+    input_name = "case",
+    group = "Primitives/bordered-elements",
+    fps = 120
+)]
+fn paint_bordered_elements(case: &BorderedElements, cx: &mut BenchAppContext) {
+    let mut window = cx.add_empty_window();
+    let scale = window.update(|window, _| window.scale_factor());
+    let extent = |count: usize| px((count * case.pitch()) as f32 / scale);
+    window.simulate_resize(size(
+        extent(BorderedElements::COLUMNS),
+        extent(case.count.div_ceil(BorderedElements::COLUMNS)),
+    ));
+    let elements = *case;
+    let root = window.update(|window, cx| window.replace_root(cx, |_, _| elements));
+    cx.run_until_idle();
+    window.update(|window, _| window.refresh());
+    cx.run_until_idle();
+    cx.bench_renderer(root, |_, _, cx| cx.notify());
+    window.update(|window, _| {
+        let scene = window.rendered_scene();
+        let glyphs = scene.monochrome_sprites.len() + scene.subpixel_sprites.len();
+        assert_eq!(glyphs, case.count, "{case} glyphs");
+        // Each border is one hollow quad or four strips of it.
+        let borders = scene
+            .quads
+            .iter()
+            .filter(|quad| quad.border_widths != Edges::default())
+            .count();
+        assert!(
+            borders == case.count || borders == 4 * case.count,
+            "{case}: {borders} border quads"
+        );
+        scene.report_scene_stats(format_args!("Primitives/bordered-elements/{case}"));
     });
     window.update(|window, _| window.remove_window());
     cx.run_until_idle();
@@ -438,6 +879,6 @@ gpui::bench_group!(
         .warm_up_time(Duration::from_millis(500))
         .measurement_time(Duration::from_secs(1))
         .sample_size(20);
-    targets = paint_rectangles, scene_ordering, scene_finish
+    targets = paint_rectangles, paint_markers, paint_bordered_elements, scene_ordering, scene_finish, text_lines
 );
 gpui::bench_main!(benches);

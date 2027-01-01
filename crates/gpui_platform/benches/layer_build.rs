@@ -1,10 +1,11 @@
 //! CPU time to rebuild and sort a cached layer with and without glass.
 //! cargo bench -p gpui_platform --bench layer_build --features bench-support,runtime_shaders
-//! Output gives the case, paint operations, batch count, fingerprint and ns per scene.
+//! Output gives the case, primitive count, batch count, fingerprint and ns per scene.
 
 use gpui::{
-    AtlasTextureId, AtlasTextureKind, AtlasTile, Backdrop, Bounds, ContentMask, MonochromeSprite,
-    Quad, ScaledPixels as Px, Scene, SpriteAnimationId, TileId, TransformationMatrix, point, size,
+    AtlasTextureId, AtlasTextureKind, AtlasTile, Backdrop, BenchPaintRecord, Bounds, ContentMask,
+    MonochromeSprite, Quad, ScaledPixels as Px, Scene, SpriteAnimationId, TileId,
+    TransformationMatrix, point, size,
 };
 use std::{hint::black_box, time::Instant};
 
@@ -12,8 +13,8 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Px> {
     Bounds::new(point(Px(x), Px(y)), size(Px(w), Px(h)))
 }
 
-fn record(rows: u32, split_every: u32, nested: bool) -> Scene {
-    let mut scene = Scene::default();
+fn record(rows: u32, split_every: u32, nested: bool) -> BenchPaintRecord {
+    let mut scene = BenchPaintRecord::default();
     let screen = rect(0., 0., 960., 720.);
     let mask = ContentMask { bounds: screen };
     let quad = |bounds| Quad {
@@ -59,7 +60,6 @@ fn record(rows: u32, split_every: u32, nested: bool) -> Scene {
         }
     }
     scene.pop_layer();
-    scene.finish();
     scene
 }
 
@@ -74,7 +74,7 @@ fn main() {
         let mut scene = Scene::default();
         let mut replay = || {
             scene.clear();
-            scene.replay(0..source.len(), black_box(&source));
+            black_box(&source).replay(&mut scene);
             scene.finish();
             black_box(&scene);
         };

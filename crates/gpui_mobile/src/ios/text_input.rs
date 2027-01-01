@@ -112,7 +112,7 @@ unsafe impl objc2::encode::Encode for ObjcNSRange {
 /// Convert a key code from UIKeyboardHIDUsage to a GPUI key string.
 ///
 /// UIKeyboardHIDUsage values are based on the USB HID specification.
-pub fn key_code_to_string(code: u32) -> String {
+pub(crate) fn key_code_to_string(code: u32) -> String {
     match code {
         // Letters (0x04-0x1D = a-z)
         0x04..=0x1D => {
@@ -181,7 +181,7 @@ pub fn key_code_to_string(code: u32) -> String {
 /// - alternate (option): 1 << 19
 /// - command: 1 << 20
 /// - numericPad: 1 << 21
-pub fn modifier_flags_to_modifiers(flags: u32) -> Modifiers {
+pub(crate) fn modifier_flags_to_modifiers(flags: u32) -> Modifiers {
     const SHIFT: u32 = 1 << 17;
     const CONTROL: u32 = 1 << 18;
     const ALT: u32 = 1 << 19;
@@ -197,7 +197,7 @@ pub fn modifier_flags_to_modifiers(flags: u32) -> Modifiers {
 }
 
 /// Create a key down event from a key code and modifiers.
-pub fn key_code_to_key_down(key_code: u32, modifier_flags: u32) -> PlatformInput {
+pub(crate) fn key_code_to_key_down(key_code: u32, modifier_flags: u32) -> PlatformInput {
     let modifiers = modifier_flags_to_modifiers(modifier_flags);
     let key = key_code_to_string(key_code);
 
@@ -219,7 +219,7 @@ pub fn key_code_to_key_down(key_code: u32, modifier_flags: u32) -> PlatformInput
 }
 
 /// Create a key up event from a key code and modifiers.
-pub fn key_code_to_key_up(key_code: u32, modifier_flags: u32) -> PlatformInput {
+pub(crate) fn key_code_to_key_up(key_code: u32, modifier_flags: u32) -> PlatformInput {
     let modifiers = modifier_flags_to_modifiers(modifier_flags);
     let key = key_code_to_string(key_code);
 

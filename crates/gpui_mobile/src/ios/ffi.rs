@@ -602,6 +602,7 @@ pub fn run_app() {
     }
 
     let platform = Rc::new(super::IosPlatform::new());
+    let dispatcher = platform.dispatcher();
     let mut application = Application::with_platform(platform);
     // Take it before calling it, so the lock is not held while the host's
     // configuration runs.
@@ -641,7 +642,7 @@ pub fn run_app() {
             // `cx.open_window` only queues the window as a main-thread task, so
             // run that work before returning: hosts call `gpui_ios_get_window()`
             // next.
-            super::dispatcher::run_with_main_thread_work(callback);
+            dispatcher.run_with_main_thread_work(callback);
         }
     }
 }

@@ -130,7 +130,7 @@ fn font_properties(font: &FontKitFont) -> font_kit::properties::Properties {
 ///
 /// This provides full text rendering support on iOS using the same
 /// CoreText framework that macOS uses, adapted for the iOS platform.
-pub struct IosTextSystem(RwLock<IosTextSystemState>);
+pub(crate) struct IosTextSystem(RwLock<IosTextSystemState>);
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct FontKey {
@@ -150,7 +150,7 @@ struct IosTextSystemState {
 }
 
 impl IosTextSystem {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(RwLock::new(IosTextSystemState {
             memory_source: MemSource::empty(),
             system_source: SystemSource::new(),
@@ -730,7 +730,7 @@ fn apply_features_and_fallbacks(
         for (tag, value) in features.tag_value_list() {
             let keys = [kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue];
             let values = [
-                CFString::new(tag).as_CFTypeRef(),
+                CFString::new(tag.as_ref()).as_CFTypeRef(),
                 CFNumber::from(*value as i32).as_CFTypeRef(),
             ];
             let dict = CFDictionaryCreate(
@@ -817,7 +817,7 @@ mod lenient_font_attributes {
         CTFontDescriptor, CTFontDescriptorCopyAttribute, kCTFontFamilyNameAttribute,
     };
 
-    pub fn family_name(descriptor: &CTFontDescriptor) -> Option<String> {
+    pub(crate) fn family_name(descriptor: &CTFontDescriptor) -> Option<String> {
         unsafe { get_string_attribute(descriptor, kCTFontFamilyNameAttribute) }
     }
 

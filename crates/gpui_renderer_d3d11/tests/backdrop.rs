@@ -14,6 +14,12 @@ use windows::{
     core::w,
 };
 
+fn rgba_at(image: &gpui::BgraImage, x: u32, y: u32) -> [u8; 4] {
+    let width = image.size().width.0 as usize;
+    let [blue, green, red, alpha] = image.pixels()[y as usize * width + x as usize];
+    [red, green, blue, alpha]
+}
+
 struct HiddenWindow(HWND);
 
 impl Drop for HiddenWindow {
@@ -128,7 +134,7 @@ fn live_backdrops_sample_the_previous_draw_before_foreground_quads() -> Result<(
         );
 
         let image = renderer.render_to_image(&scene, WindowBackgroundAppearance::Opaque)?;
-        let pixel = |x, y| image.get_pixel(shift as u32 + x, y).0;
+        let pixel = |x, y| rgba_at(&image, shift as u32 + x, y);
         assert_eq!(pixel(17, 26), expected, "first lens");
         assert_eq!(pixel(9, 16), expected, "second lens");
         assert_eq!(pixel(17, 32), [0, 0, 0, 255], "content mask");
@@ -140,7 +146,7 @@ fn live_backdrops_sample_the_previous_draw_before_foreground_quads() -> Result<(
         scene.insert_primitive(quad(stripe, white()));
         scene.finish();
         let image = renderer.render_to_image(&scene, WindowBackgroundAppearance::Opaque)?;
-        assert_eq!(image.get_pixel(shift as u32 + 17, 16).0, [0, 0, 0, 255]);
+        assert_eq!(rgba_at(&image, shift as u32 + 17, 16), [0, 0, 0, 255]);
 
         scene.insert_primitive(Backdrop {
             opacity: 0.5,
@@ -156,7 +162,7 @@ fn live_backdrops_sample_the_previous_draw_before_foreground_quads() -> Result<(
         // Dispersion moves red and blue off the stripe, leaving a green center
         // tap (weight 1/4). Only the two vertical taps also hit white (1/4).
         // Half opacity over black yields (1/8, 1/4, 1/8).
-        let pixel = image.get_pixel(shift as u32 + 17, 16).0;
+        let pixel = rgba_at(&image, shift as u32 + 17, 16);
         for (actual, expected) in pixel.into_iter().zip([32, 64, 32, 255]) {
             assert!(actual.abs_diff(expected) <= 1, "blurred lens: {pixel:?}");
         }
@@ -200,7 +206,7 @@ fn liquid_shapes_bridge_the_gap_and_reflect_directional_light() -> Result<()> {
         scene.finish();
 
         let image = renderer.render_to_image(&scene, WindowBackgroundAppearance::Opaque)?;
-        let brightness = |x, y| image.get_pixel(x, y).0[0];
+        let brightness = |x, y| rgba_at(&image, x, y)[0];
         assert_eq!(brightness(31, 24) > 20, blend_radius > 0., "liquid bridge");
         assert!(brightness(55, 24) > brightness(8, 24), "light faces right");
         assert_eq!(brightness(8, 8), 0, "rounded corner");
@@ -244,7 +250,7 @@ fn reduced_blur_filters_stripes_but_preserves_the_full_resolution_rim() -> Resul
         assert_eq!(scene.backdrops[0].blur_scale(), scale);
 
         let image = renderer.render_to_image(&scene, WindowBackgroundAppearance::Opaque)?;
-        let brightness = |x| image.get_pixel(x, 100).0[0];
+        let brightness = |x| rgba_at(&image, x, 100)[0];
         assert!(brightness(64) > 250 && brightness(65) < 5, "sharp rim");
         for x in [128, 129] {
             assert!(

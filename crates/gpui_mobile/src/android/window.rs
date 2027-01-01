@@ -37,8 +37,7 @@ use futures::channel::oneshot;
 use gpui::{
     self, AtlasKey, AtlasTile, Capslock, DispatchEventResult, GpuSpecs, Modifiers, PlatformAtlas,
     PlatformDisplay, PlatformInputHandler, PlatformWindow, PromptButton, PromptLevel,
-    RequestFrameOptions, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
-    WindowVisibility,
+    RequestFrameOptions, WindowBackgroundAppearance, WindowBounds, WindowVisibility,
 };
 use gpui_wgpu::{GpuContext, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 use parking_lot::Mutex;
@@ -758,21 +757,6 @@ impl AndroidWindow {
 
     // ── drawing ───────────────────────────────────────────────────────────────
 
-    /// Returns `true` when the scene contains no renderable primitives.
-    ///
-    /// Checks every primitive bucket instead of just `quads`, because text
-    /// and images are emitted as sprite primitives.
-    fn scene_is_empty(scene: &gpui::Scene) -> bool {
-        scene.shadows.is_empty()
-            && scene.quads.is_empty()
-            && scene.paths.is_empty()
-            && scene.underlines.is_empty()
-            && scene.monochrome_sprites.is_empty()
-            && scene.subpixel_sprites.is_empty()
-            && scene.polychrome_sprites.is_empty()
-            && scene.surfaces.is_empty()
-    }
-
     /// Draw `scene` into the window's next frame.
     ///
     /// Accepts a `gpui::Scene` directly — the `gpui_wgpu::WgpuRenderer`
@@ -794,13 +778,19 @@ impl AndroidWindow {
     /// - Intermittently during fast scrolling if the layout pass
     ///   hasn't produced new content yet.
     pub fn draw(&self, scene: &gpui::Scene) {
+        self.draw_scene(scene);
+    }
+
+    fn draw_scene(&self, scene: &gpui::Scene) -> gpui::DrawOutcome {
         // Skip only truly empty scenes. Text and images are emitted as sprite
         // primitives, not quads, so checking `scene.quads` alone can drop
         // valid text-only frames during scroll or cache refresh and produce
         // the flicker we were trying to avoid.
-        if Self::scene_is_empty(scene) {
+        if scene.len() == 0 {
             log::trace!("AndroidWindow::draw — skipping empty scene");
-            return;
+            // Keeping the previous frame is intentional. Retrying the very
+            // same empty scene every vsync would never produce content.
+            return gpui::DrawOutcome::Presented;
         }
 
         // Take the renderer out of state so we can draw WITHOUT holding
@@ -813,15 +803,20 @@ impl AndroidWindow {
             let mut state = self.state.lock();
             match state.renderer.take() {
                 Some(r) => r,
-                None => return,
+                None => return gpui::DrawOutcome::Deferred,
             }
         };
 
-        renderer.draw(scene);
+        let presented = renderer.draw(scene);
 
         // Put the renderer back.
         let mut state = self.state.lock();
         state.renderer = Some(renderer);
+        if presented {
+            gpui::DrawOutcome::Presented
+        } else {
+            gpui::DrawOutcome::Deferred
+        }
     }
 
     /// Invoke the `request_frame_callback` if one is registered.
@@ -1164,12 +1159,12 @@ impl AndroidWindow {
     }
 
     /// Returns the sprite atlas from the renderer, if available.
-    pub fn sprite_atlas(&self) -> Option<Arc<dyn PlatformAtlas>> {
+    pub fn sprite_atlas(&self) -> Option<Rc<dyn PlatformAtlas>> {
         let state = self.state.lock();
         state
             .renderer
             .as_ref()
-            .map(|r| r.sprite_atlas().clone() as Arc<dyn PlatformAtlas>)
+            .map(|r| r.sprite_atlas().clone() as Rc<dyn PlatformAtlas>)
     }
 
     /// Returns GPU specs from the renderer, if available.
@@ -1648,6 +1643,7 @@ impl PlatformWindow for AndroidPlatformWindow {
             let mut cb = send_callback.lock();
             cb(RequestFrameOptions {
                 require_presentation: false,
+                bypass_inactive_throttling: false,
                 force_render: text_dirty || surface_new,
                 signal_at,
                 signal_source,
@@ -1747,6 +1743,7 @@ impl PlatformWindow for AndroidPlatformWindow {
                     position: gpui::point(gpui::px(touch.x / scale), gpui::px(touch.y / scale)),
                     predicted_position: None,
                     force: None,
+                    timestamp: None,
                 };
                 let pointer_phase = match phase {
                     gpui::TouchPhase::Started => crate::pinch::PointerPhase::Down,
@@ -1914,10 +1911,6 @@ impl PlatformWindow for AndroidPlatformWindow {
         // Android app lifecycle is managed by the system.
     }
 
-    fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
-        // No window controls on Android.
-    }
-
     fn on_close(&self, callback: Box<dyn FnOnce()>) {
         // PlatformWindow gives us Box<dyn FnOnce()> (not Send).
         // AndroidWindow::on_close requires Send.  On Android, the close
@@ -1974,7 +1967,7 @@ impl PlatformWindow for AndroidPlatformWindow {
         super::frame_source::schedule_frame();
     }
 
-    fn draw(&self, scene: &gpui::Scene) {
+    fn draw(&self, scene: &gpui::Scene) -> gpui::DrawOutcome {
         // gpui_wgpu::WgpuRenderer natively consumes gpui::Scene — no bridging needed.
         log::trace!(
             "AndroidPlatformWindow::draw — {} quads, {} shadows",
@@ -1982,13 +1975,13 @@ impl PlatformWindow for AndroidPlatformWindow {
             scene.shadows.len(),
         );
 
-        self.window.draw(scene);
+        self.window.draw_scene(scene)
     }
 
-    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {
         self.window
             .sprite_atlas()
-            .unwrap_or_else(|| Arc::new(FallbackAtlas::new()))
+            .unwrap_or_else(|| Rc::new(FallbackAtlas::new()))
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {

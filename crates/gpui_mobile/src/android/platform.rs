@@ -25,27 +25,19 @@
 //! 3. `APP_CMD_INIT_WINDOW` → `open_window` or `window.init_window()`.
 //! 4. `APP_CMD_TERM_WINDOW` → `window.term_window()`.
 //! 5. `quit()` sets the shutdown flag; the main loop exits on the next tick.
-//!
-//! ## No GPUI workspace dependency
-//!
-//! All GPUI trait / type references are **stubbed out** locally so this file
-//! compiles in isolation.  Replace the stub section with `use gpui::*` when
-//! building inside the full workspace.
 
 use anyhow::Result;
 use futures::channel::oneshot;
 use gpui::{
-    Action, ActivityGuard, AnyWindowHandle, BackgroundExecutor, ClipboardItem, CursorStyle,
-    ForegroundExecutor, GestureTuning, KeybindingKeystroke, Keymap, Keystroke, Menu, MenuItem,
-    OperatingSystem, PathPromptOptions, Platform, PlatformDisplay, PlatformGestures, PlatformInfo,
-    PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTarget, PlatformTextSystem,
-    PlatformWindow, ScrollPhysics, Task, ThermalState, WindowAppearance, WindowParams,
+    ActivityGuard, AnyWindowHandle, ClipboardItem, ClipboardKind, CursorStyle, ForegroundExecutor,
+    GestureTuning, OperatingSystem, PathPromptOptions, Platform, PlatformDisplay, PlatformGestures,
+    PlatformInfo, PlatformKeyboardLayout, PlatformTarget, PlatformTextSystem, PlatformWindow,
+    ScrollPhysics, Task, ThermalState, WindowAppearance, WindowParams,
 };
 use gpui_wgpu::CosmicTextSystem;
 use parking_lot::Mutex;
 use std::{
     cell::RefCell,
-    collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -287,7 +279,7 @@ struct AndroidPlatformState {
 // `GpuContext = Rc<RefCell<Option<WgpuContext>>>`) happens exclusively on the
 // Android main thread.  The `Rc` never escapes to another thread; we just need
 // `Send` so that `Arc<AndroidPlatform>` satisfies the `Sync` bound required by
-// `static OnceLock<Arc<AndroidPlatform>>`.
+// the JNI registration shared with background tasks.
 unsafe impl Send for AndroidPlatformState {}
 
 // ── AndroidPlatform ───────────────────────────────────────────────────────────
@@ -542,6 +534,7 @@ impl AndroidPlatform {
         };
 
         log::info!("AndroidPlatform::new — headless={headless}");
+        dispatcher.start_session();
 
         Self {
             state: Mutex::new(AndroidPlatformState {
@@ -1119,10 +1112,11 @@ impl AndroidPlatform {
 
     /// The event loop must not block while foreground tasks are queued.
     pub(crate) fn has_main_thread_tasks(&self) -> bool {
-        self.state.lock().dispatcher.has_main_thread_tasks()
+        let dispatcher = self.foreground_executor();
+        dispatcher.has_main_thread_tasks() || dispatcher.session().has_pending_turns()
     }
 
-    /// Drain all pending main-thread tasks synchronously.
+    /// Drain native callbacks and poll the foreground work ready for this turn.
     ///
     /// The main loop calls this each time the looper wakes it; headless tests
     /// call it directly. The state lock is released before any task runs:
@@ -1131,6 +1125,15 @@ impl AndroidPlatform {
     pub fn flush_main_thread_tasks(&self) {
         let dispatcher = Arc::clone(&self.state.lock().dispatcher);
         dispatcher.flush_main_thread_tasks();
+        if dispatcher.is_main_thread() {
+            dispatcher.run_foreground_turns();
+        }
+    }
+}
+
+impl Drop for AndroidPlatform {
+    fn drop(&mut self) {
+        self.state.get_mut().dispatcher.close_session();
     }
 }
 
@@ -1182,14 +1185,8 @@ impl Platform for AndroidPlatform {
         Some(Rc::new(AndroidGestures))
     }
 
-    fn background_executor(&self) -> BackgroundExecutor {
-        let dispatcher: Arc<dyn gpui::PlatformDispatcher> = self.state.lock().dispatcher.clone();
-        BackgroundExecutor::new(dispatcher)
-    }
-
     fn foreground_executor(&self) -> ForegroundExecutor {
-        let dispatcher: Arc<dyn gpui::PlatformDispatcher> = self.state.lock().dispatcher.clone();
-        ForegroundExecutor::new(dispatcher)
+        self.foreground_executor().session().executor()
     }
 
     fn text_system(&self) -> Arc<dyn PlatformTextSystem> {
@@ -1208,6 +1205,15 @@ impl Platform for AndroidPlatform {
         self.run(send_callback);
     }
 
+    fn quits_after_last_window_by_default(&self) -> bool {
+        // Android controls the activity lifetime, including surface recreation.
+        false
+    }
+
+    fn prevent_app_nap(&self, _reason: &str) -> ActivityGuard {
+        ActivityGuard::noop()
+    }
+
     fn quit(&self) {
         AndroidPlatform::quit(self);
     }
@@ -1218,18 +1224,6 @@ impl Platform for AndroidPlatform {
 
     fn activate(&self, _ignoring_other_apps: bool) {
         self.state.lock().is_active = true;
-    }
-
-    fn hide(&self) {
-        // No-op: Android apps don't "hide" in the macOS sense.
-    }
-
-    fn hide_other_apps(&self) {
-        // No-op: not applicable on Android.
-    }
-
-    fn unhide_other_apps(&self) {
-        // No-op: not applicable on Android.
     }
 
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
@@ -1370,26 +1364,6 @@ impl Platform for AndroidPlatform {
         });
     }
 
-    fn set_menus(&self, _menus: Vec<Menu>, _keymap: &Keymap) {
-        // No-op: Android doesn't have macOS-style menus.
-    }
-
-    fn set_dock_menu(&self, _menu: Vec<MenuItem>, _keymap: &Keymap) {
-        // No-op: Android doesn't have a dock.
-    }
-
-    fn on_app_menu_action(&self, _callback: Box<dyn FnMut(&dyn Action)>) {
-        // No-op: no app menu on Android.
-    }
-
-    fn on_will_open_app_menu(&self, _callback: Box<dyn FnMut()>) {
-        // No-op.
-    }
-
-    fn on_validate_app_menu_command(&self, _callback: Box<dyn FnMut(&dyn Action) -> bool>) {
-        // No-op.
-    }
-
     fn thermal_state(&self) -> ThermalState {
         ThermalState::Nominal
     }
@@ -1429,11 +1403,13 @@ impl Platform for AndroidPlatform {
         true
     }
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        let ClipboardKind::Standard = kind;
         AndroidPlatform::read_from_clipboard(self).map(ClipboardItem::new_string)
     }
 
-    fn write_to_clipboard(&self, item: ClipboardItem) {
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        let ClipboardKind::Standard = kind;
         // Only text reaches the system clipboard; an image-only item would
         // otherwise replace whatever the user copied with an empty string.
         match item.text() {
@@ -1463,10 +1439,6 @@ impl Platform for AndroidPlatform {
         ))
     }
 
-    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
-        Rc::new(AndroidKeyboardMapper)
-    }
-
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
         self.state.lock().keyboard_layout_callback = Some(unsafe {
             std::mem::transmute::<Box<dyn FnMut()>, Box<dyn FnMut() + Send>>(callback)
@@ -1474,32 +1446,10 @@ impl Platform for AndroidPlatform {
     }
 }
 
-// ── Android keyboard mapper (stub) ───────────────────────────────────────────
-
-/// Minimal `PlatformKeyboardMapper` for Android.
-///
-/// On Android there are no macOS-style key equivalents; we pass keystrokes
-/// through unchanged.
-struct AndroidKeyboardMapper;
-
-impl PlatformKeyboardMapper for AndroidKeyboardMapper {
-    fn map_key_equivalent(
-        &self,
-        keystroke: Keystroke,
-        _use_key_equivalents: bool,
-    ) -> KeybindingKeystroke {
-        KeybindingKeystroke::from_keystroke(keystroke)
-    }
-
-    fn get_key_equivalents(&self) -> Option<&HashMap<char, char, rustc_hash::FxBuildHasher>> {
-        None
-    }
-}
-
 // ── SharedPlatform — Rc-friendly wrapper around Arc<AndroidPlatform> ─────────
 //
 // GPUI's `Application::with_platform` requires `Rc<dyn Platform>`.
-// The global `PLATFORM` in `jni` stores `Arc<AndroidPlatform>`.
+// The current Activity registration in `jni` stores `Arc<AndroidPlatform>`.
 // `SharedPlatform` bridges the two: it holds `Arc<AndroidPlatform>` and
 // implements `Platform` by delegating every call, so it can be wrapped
 // in `Rc` and handed to GPUI while sharing the same underlying state.
@@ -1525,6 +1475,12 @@ impl SharedPlatform {
 /// so the compiler never accidentally picks the inherent method (which may
 /// have a different return type).
 impl Platform for SharedPlatform {
+    fn quits_after_last_window_by_default(&self) -> bool {
+        <AndroidPlatform as Platform>::quits_after_last_window_by_default(&self.0)
+    }
+    fn prevent_app_nap(&self, reason: &str) -> ActivityGuard {
+        <AndroidPlatform as Platform>::prevent_app_nap(&self.0, reason)
+    }
     fn platform_info(&self) -> PlatformInfo {
         PlatformInfo {
             os: OperatingSystem::Android,
@@ -1537,9 +1493,6 @@ impl Platform for SharedPlatform {
 
     fn gestures(&self) -> Option<Rc<dyn PlatformGestures>> {
         <AndroidPlatform as Platform>::gestures(&self.0)
-    }
-    fn background_executor(&self) -> BackgroundExecutor {
-        <AndroidPlatform as Platform>::background_executor(&self.0)
     }
     fn foreground_executor(&self) -> ForegroundExecutor {
         <AndroidPlatform as Platform>::foreground_executor(&self.0)
@@ -1558,15 +1511,6 @@ impl Platform for SharedPlatform {
     }
     fn activate(&self, ignoring_other_apps: bool) {
         <AndroidPlatform as Platform>::activate(&self.0, ignoring_other_apps)
-    }
-    fn hide(&self) {
-        <AndroidPlatform as Platform>::hide(&self.0)
-    }
-    fn hide_other_apps(&self) {
-        <AndroidPlatform as Platform>::hide_other_apps(&self.0)
-    }
-    fn unhide_other_apps(&self) {
-        <AndroidPlatform as Platform>::unhide_other_apps(&self.0)
     }
     fn displays(&self) -> Vec<Rc<dyn PlatformDisplay>> {
         <AndroidPlatform as Platform>::displays(&self.0)
@@ -1636,21 +1580,6 @@ impl Platform for SharedPlatform {
     fn on_reopen(&self, callback: Box<dyn FnMut()>) {
         <AndroidPlatform as Platform>::on_reopen(&self.0, callback)
     }
-    fn set_menus(&self, menus: Vec<Menu>, keymap: &Keymap) {
-        <AndroidPlatform as Platform>::set_menus(&self.0, menus, keymap)
-    }
-    fn set_dock_menu(&self, menu: Vec<MenuItem>, keymap: &Keymap) {
-        <AndroidPlatform as Platform>::set_dock_menu(&self.0, menu, keymap)
-    }
-    fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn Action)>) {
-        <AndroidPlatform as Platform>::on_app_menu_action(&self.0, callback)
-    }
-    fn on_will_open_app_menu(&self, callback: Box<dyn FnMut()>) {
-        <AndroidPlatform as Platform>::on_will_open_app_menu(&self.0, callback)
-    }
-    fn on_validate_app_menu_command(&self, callback: Box<dyn FnMut(&dyn Action) -> bool>) {
-        <AndroidPlatform as Platform>::on_validate_app_menu_command(&self.0, callback)
-    }
     fn thermal_state(&self) -> ThermalState {
         <AndroidPlatform as Platform>::thermal_state(&self.0)
     }
@@ -1672,11 +1601,11 @@ impl Platform for SharedPlatform {
     fn should_auto_hide_scrollbars(&self) -> bool {
         <AndroidPlatform as Platform>::should_auto_hide_scrollbars(&self.0)
     }
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        <AndroidPlatform as Platform>::write_to_clipboard(&self.0, item)
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
+        <AndroidPlatform as Platform>::write_clipboard(&self.0, kind, item)
     }
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        <AndroidPlatform as Platform>::read_from_clipboard(&self.0)
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
+        <AndroidPlatform as Platform>::read_clipboard(&self.0, kind)
     }
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
         <AndroidPlatform as Platform>::write_credentials(&self.0, url, username, password)
@@ -1689,9 +1618,6 @@ impl Platform for SharedPlatform {
     }
     fn keyboard_layout(&self) -> Box<dyn PlatformKeyboardLayout> {
         <AndroidPlatform as Platform>::keyboard_layout(&self.0)
-    }
-    fn keyboard_mapper(&self) -> Rc<dyn PlatformKeyboardMapper> {
-        <AndroidPlatform as Platform>::keyboard_mapper(&self.0)
     }
     fn on_keyboard_layout_change(&self, callback: Box<dyn FnMut()>) {
         <AndroidPlatform as Platform>::on_keyboard_layout_change(&self.0, callback)

@@ -4,16 +4,17 @@ use std::{num::NonZeroUsize, rc::Rc, time::Duration};
 use crate::{
     AnyElement, App, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
     ParentElement, SpringAnimation, SpringConfig, SpringPlayback, SpringState, SpringTarget, Task,
-    Window,
+    Window, linear,
 };
 
-pub use easing::*;
 use smallvec::SmallVec;
 
 /// An animation that can be applied to an element.
 #[derive(Clone)]
 pub struct Animation {
-    /// The amount of time for which this animation should run
+    /// The amount of time for which this animation should run.
+    /// At zero, a oneshot animation renders its end state right away, and a
+    /// repeating one stays at its start state.
     pub duration: Duration,
     /// Whether to repeat this animation when it finishes
     pub oneshot: bool,
@@ -84,6 +85,58 @@ impl Animation {
         self.steps = NonZeroUsize::new(steps);
         self
     }
+
+    fn frame(&self, start: Instant, now: Instant, cx: &App) -> (f32, NextFrame) {
+        if cx.reduce_motion() || self.duration.is_zero() {
+            return (if self.oneshot { 1.0 } else { 0.0 }, NextFrame::Done);
+        }
+
+        let elapsed = if self.synced {
+            let elapsed = now - cx.synced_animation_epoch;
+            // Reduce modulo the duration before f32 conversion, which loses sub-second precision at scale.
+            Duration::from_nanos((elapsed.as_nanos() % self.duration.as_nanos()) as u64)
+        } else {
+            now - start
+        };
+
+        if let Some(steps) = self.steps {
+            // Steps rarely start on a whole nanosecond, so count them in integers.
+            let (elapsed, duration) = (elapsed.as_nanos(), self.duration.as_nanos());
+            let steps = steps.get() as u128;
+            let step = elapsed * steps / duration;
+            if self.oneshot && step >= steps {
+                return (1.0, NextFrame::Done);
+            }
+            let delta = (step % steps) as f32 / steps as f32;
+            let starts_in = ((step + 1) * duration).div_ceil(steps) - elapsed;
+            let deadline = now + Duration::from_nanos(starts_in as u64);
+            return (delta, NextFrame::At(deadline));
+        }
+
+        let mut delta = elapsed.as_secs_f32() / self.duration.as_secs_f32();
+        if delta > 1.0 {
+            if self.oneshot {
+                return (1.0, NextFrame::Done);
+            }
+            delta %= 1.0;
+        }
+        let next = match self.max_fps {
+            Some(fps) if fps.is_finite() && fps > 0.0 => Duration::try_from_secs_f32(1.0 / fps)
+                .ok()
+                .and_then(|interval| now.checked_add(interval))
+                .map_or(NextFrame::Never, NextFrame::At),
+            _ => NextFrame::Immediate,
+        };
+        (delta, next)
+    }
+}
+
+enum NextFrame {
+    Done,
+    Immediate,
+    At(Instant),
+    /// Not finished, but the next frame is too far away for the clock.
+    Never,
 }
 
 /// An extension trait for adding the animation wrapper to both Elements and Components
@@ -112,7 +165,10 @@ pub trait AnimationExt {
         }
     }
 
-    /// Render this component or element with a chain of animations
+    /// Render this component or element with a chain of animations.
+    ///
+    /// When `animations` is empty, the element renders unmodified without
+    /// calling `animator`.
     fn with_animations(
         self,
         id: impl Into<ElementId>,
@@ -292,10 +348,10 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
         window: &mut Window,
         cx: &mut App,
     ) -> (crate::LayoutId, Self::RequestLayoutState) {
-        window.with_element_state(global_id.unwrap(), |state, window| {
+        window.with_element_state_mut(global_id.unwrap(), |state, window| {
             let now = cx.background_executor().now();
             let initial = self.initial.unwrap_or(self.target);
-            let mut state = state.unwrap_or_else(|| SpringElementState {
+            let state = state.get_or_insert_with(|| SpringElementState {
                 spring: SpringState {
                     position: initial,
                     velocity: 0.0,
@@ -374,7 +430,7 @@ impl<E: IntoElement + 'static> Element for SpringAnimationElement<E> {
                 window.request_animation_frame();
             }
 
-            ((element.request_layout(window, cx), element), state)
+            (element.request_layout(window, cx), element)
         })
     }
 
@@ -423,92 +479,51 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
         window: &mut Window,
         cx: &mut App,
     ) -> (crate::LayoutId, Self::RequestLayoutState) {
-        window.with_element_state(global_id.unwrap(), |state, window| {
+        let Some(last) = self.animations.len().checked_sub(1) else {
+            let mut element = self
+                .element
+                .take()
+                .expect("should only be called once")
+                .into_any_element();
+            return (element.request_layout(window, cx), element);
+        };
+
+        window.with_element_state_mut(global_id.unwrap(), |state, window| {
             let now = cx.background_executor().now();
-            let mut state = state.unwrap_or_else(|| AnimationState {
+            let state = state.get_or_insert_with(|| AnimationState {
                 start: now,
                 animation_ix: 0,
                 wake: None,
             });
-            let (animation_ix, delta, done, next_step) = if cx.reduce_motion() {
-                let animation_ix = self.animations.len() - 1;
-                let delta = if self.animations[animation_ix].oneshot {
-                    1.0
-                } else {
-                    0.0
-                };
-                (animation_ix, delta, true, None)
+            let animation_ix = if cx.reduce_motion() {
+                last
             } else {
                 // The chain can be shorter than on the render that handed off to this index.
-                state.animation_ix = state.animation_ix.min(self.animations.len() - 1);
-                let animation_ix = state.animation_ix;
-                let duration = self.animations[animation_ix].duration;
-
-                let elapsed = if self.animations[animation_ix].synced && !duration.is_zero() {
-                    let elapsed = now - cx.synced_animation_epoch;
-                    // Reduce modulo the duration before f32 conversion, which loses sub-second precision at scale.
-                    Duration::from_nanos((elapsed.as_nanos() % duration.as_nanos()) as u64)
-                } else {
-                    now - state.start
-                };
-                let mut delta = elapsed.as_secs_f32() / duration.as_secs_f32();
-                let mut finished = delta > 1.0;
-                let mut next_step = None;
-                if let Some(steps) = self.animations[animation_ix].steps
-                    && !duration.is_zero()
-                {
-                    // Steps rarely start on a whole nanosecond, so count them in integers.
-                    let (elapsed, duration) = (elapsed.as_nanos(), duration.as_nanos());
-                    let steps = steps.get() as u128;
-                    let step = elapsed * steps / duration;
-                    delta = (step % steps) as f32 / steps as f32;
-                    finished = self.animations[animation_ix].oneshot && step >= steps;
-                    if !finished {
-                        let starts_in = ((step + 1) * duration).div_ceil(steps) - elapsed;
-                        next_step = Some(now + Duration::from_nanos(starts_in as u64));
-                    }
-                }
-
-                let mut done = false;
-                if finished {
-                    if self.animations[animation_ix].oneshot {
-                        if animation_ix >= self.animations.len() - 1 {
-                            done = true;
-                        } else {
-                            state.start = now;
-                            state.animation_ix += 1;
-                            state.wake = None;
-                        }
-                        delta = 1.0;
-                    } else {
-                        delta %= 1.0;
-                    }
-                }
-                (animation_ix, delta, done, next_step)
+                state.animation_ix = state.animation_ix.min(last);
+                state.animation_ix
             };
-            let delta = (self.animations[animation_ix].easing)(delta);
+            let animation = &self.animations[animation_ix];
+            let (delta, next) = animation.frame(state.start, now, cx);
+            let delta = (animation.easing)(delta);
 
             debug_assert!(delta.is_finite(), "animated value should be finite");
 
             let element = self.element.take().expect("should only be called once");
             let mut element = (self.animator)(element, animation_ix, delta).into_any_element();
 
-            if let Some(next_step) = next_step {
-                state.render_at(next_step, window, cx);
-            } else if !done {
-                // A hand-off requests the next frame, so the next animation's cap counts from its
-                // first render, as it does after mounting. A stepped animation has no cap.
-                let animation = &self.animations[animation_ix];
-                let handed_off = state.animation_ix != animation_ix;
-                match animation.max_fps.filter(|_| animation.steps.is_none()) {
-                    Some(max_fps) if max_fps.is_finite() && max_fps > 0.0 && !handed_off => {
-                        state.render_at(now + Duration::from_secs_f32(1.0 / max_fps), window, cx)
-                    }
-                    _ => window.request_animation_frame(),
+            match next {
+                NextFrame::Done if animation.oneshot && animation_ix < last => {
+                    state.start = now;
+                    state.animation_ix += 1;
+                    state.wake = None;
+                    window.request_animation_frame();
                 }
+                NextFrame::Done | NextFrame::Never => {}
+                NextFrame::Immediate => window.request_animation_frame(),
+                NextFrame::At(deadline) => state.render_at(deadline, window, cx),
             }
 
-            ((element.request_layout(window, cx), element), state)
+            (element.request_layout(window, cx), element)
         })
     }
 
@@ -538,78 +553,13 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
     }
 }
 
-mod easing {
-    use std::f32::consts::PI;
-
-    /// The linear easing function, or delta itself
-    pub fn linear(delta: f32) -> f32 {
-        delta
-    }
-
-    /// The quadratic easing function, delta * delta
-    pub fn quadratic(delta: f32) -> f32 {
-        delta * delta
-    }
-
-    /// The quadratic ease-in-out function, which starts and ends slowly but speeds up in the middle
-    pub fn ease_in_out(delta: f32) -> f32 {
-        if delta < 0.5 {
-            2.0 * delta * delta
-        } else {
-            let x = -2.0 * delta + 2.0;
-            1.0 - x * x / 2.0
-        }
-    }
-
-    /// The Quint ease-out function, which starts quickly and decelerates to a stop
-    pub fn ease_out_quint() -> impl Fn(f32) -> f32 {
-        move |delta| 1.0 - (1.0 - delta).powi(5)
-    }
-
-    /// A heartbeat: a strong beat, a weaker one, then a rest. Starts and ends at 0 and peaks at 1.
-    pub fn heartbeat(delta: f32) -> f32 {
-        let beat = |center: f32, width: f32, height: f32| {
-            let x = (delta - center) / width;
-            height * (-x * x).exp()
-        };
-        beat(0.2, 0.06, 1.0) + beat(0.4, 0.05, 0.58)
-    }
-
-    /// Apply the given easing function, first in the forward direction and then in the reverse direction
-    pub fn bounce(easing: impl Fn(f32) -> f32) -> impl Fn(f32) -> f32 {
-        move |delta| {
-            if delta < 0.5 {
-                easing(delta * 2.0)
-            } else {
-                easing((1.0 - delta) * 2.0)
-            }
-        }
-    }
-
-    /// A custom easing function for pulsating alpha that slows down as it approaches 0.1
-    pub fn pulsating_between(min: f32, max: f32) -> impl Fn(f32) -> f32 {
-        let range = max - min;
-
-        move |delta| {
-            // Use a combination of sine and cubic functions for a more natural breathing rhythm
-            let t = (delta * 2.0 * PI).sin();
-            let breath = (t * t * t + t) / 2.0;
-
-            // Map the breath to our desired alpha range
-            let normalized_alpha = (breath + 1.0) / 2.0;
-
-            min + (normalized_alpha * range)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{cell::RefCell, rc::Rc, time::Duration};
 
     use crate::{
-        Animation, Context, InteractiveElement, Pixels, Render, SpringAnimation, SpringConfig,
-        TestAppContext, WindowHandle, div, prelude::*, px, size,
+        Animation, Bounds, Context, InteractiveElement, Pixels, Render, SpringAnimation,
+        SpringConfig, TestAppContext, WindowHandle, canvas, div, prelude::*, px, size,
     };
 
     use super::*;
@@ -716,8 +666,15 @@ mod tests {
 
     fn simulate_next_frame<V: Render>(window: &WindowHandle<V>, cx: &mut TestAppContext) -> usize {
         let callback_count = window
-            .update(cx, |_, window, cx| window.simulate_next_frame(cx))
+            .update(cx, |_, window, _| {
+                window.next_frame_callbacks.borrow().len()
+            })
             .unwrap();
+        let delivered = cx
+            .platform()
+            .expect_window((*window).into())
+            .simulate_scheduled_frame();
+        assert!(delivered || callback_count == 0);
         cx.run_until_parked();
         callback_count
     }
@@ -769,7 +726,7 @@ mod tests {
                 rendered_values,
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(*rendered_values.borrow(), vec![px(0.0)]);
 
         window
@@ -778,9 +735,9 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
 
-        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.advance_clock(Duration::from_millis(50));
         assert!(simulate_next_frame(&window, cx) > 0);
         let value_before_retargeting = *rendered_values.borrow().last().unwrap();
         assert!(value_before_retargeting > px(0.0));
@@ -792,9 +749,9 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
 
-        cx.executor().advance_clock(Duration::from_millis(5));
+        cx.advance_clock(Duration::from_millis(5));
         assert!(simulate_next_frame(&window, cx) > 0);
         let value_after_retargeting = *rendered_values.borrow().last().unwrap();
         assert!(value_after_retargeting > value_before_retargeting);
@@ -812,7 +769,7 @@ mod tests {
                 rendered_values,
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
 
         window
             .update(cx, |view, _, cx| {
@@ -820,8 +777,8 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_frame();
+        cx.advance_clock(Duration::from_millis(50));
         assert!(simulate_next_frame(&window, cx) > 0);
 
         window
@@ -831,13 +788,12 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
+        assert!(simulate_next_frame(&window, cx) > 0);
         let paused_value = *rendered_values.borrow().last().unwrap();
 
-        cx.executor().advance_clock(Duration::from_millis(500));
-        assert!(simulate_next_frame(&window, cx) > 0);
-        assert_eq!(*rendered_values.borrow().last().unwrap(), paused_value);
+        cx.advance_clock(Duration::from_millis(500));
         assert_eq!(simulate_next_frame(&window, cx), 0);
+        assert_eq!(*rendered_values.borrow().last().unwrap(), paused_value);
 
         window
             .update(cx, |view, _, cx| {
@@ -845,8 +801,8 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_millis(5));
+        cx.run_frame();
+        cx.advance_clock(Duration::from_millis(5));
         assert!(simulate_next_frame(&window, cx) > 0);
         assert!(*rendered_values.borrow().last().unwrap() > paused_value);
     }
@@ -863,7 +819,7 @@ mod tests {
                 rendered_values,
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
 
         window
             .update(cx, |view, _, cx| {
@@ -871,8 +827,8 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_frame();
+        cx.advance_clock(Duration::from_millis(50));
         assert!(simulate_next_frame(&window, cx) > 0);
 
         window
@@ -882,13 +838,12 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
+        assert!(simulate_next_frame(&window, cx) > 0);
         let stopped_value = *rendered_values.borrow().last().unwrap();
 
-        cx.executor().advance_clock(Duration::from_millis(500));
-        assert!(simulate_next_frame(&window, cx) > 0);
-        assert_eq!(*rendered_values.borrow().last().unwrap(), stopped_value);
+        cx.advance_clock(Duration::from_millis(500));
         assert_eq!(simulate_next_frame(&window, cx), 0);
+        assert_eq!(*rendered_values.borrow().last().unwrap(), stopped_value);
 
         window
             .update(cx, |view, _, cx| {
@@ -897,7 +852,7 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(*rendered_values.borrow().last().unwrap(), stopped_value);
         assert_eq!(simulate_next_frame(&window, cx), 0);
     }
@@ -917,7 +872,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(*rendered_values.borrow(), vec![px(20.0)]);
 
-        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.advance_clock(Duration::from_millis(50));
         assert!(simulate_next_frame(&window, cx) > 0);
         assert!(*rendered_values.borrow().last().unwrap() > px(20.0));
 
@@ -927,9 +882,8 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
-        assert_eq!(*rendered_values.borrow().last().unwrap(), px(20.0));
         assert!(simulate_next_frame(&window, cx) > 0);
+        assert_eq!(*rendered_values.borrow().last().unwrap(), px(20.0));
         assert_eq!(simulate_next_frame(&window, cx), 0);
 
         window
@@ -938,7 +892,7 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(*rendered_values.borrow().last().unwrap(), px(100.0));
         assert_eq!(simulate_next_frame(&window, cx), 0);
     }
@@ -956,7 +910,7 @@ mod tests {
                 rendered_values,
             }
         });
-        cx.run_until_parked();
+        cx.run_frame();
 
         assert_eq!(*rendered_values.borrow(), vec![px(100.0)]);
         assert_eq!(simulate_next_frame(&window, cx), 0);
@@ -999,13 +953,26 @@ mod tests {
         assert_eq!(simulate_next_frame(&window, cx), 0);
         assert_deltas_approx_eq(&[0.0]);
 
-        cx.executor().advance_clock(Duration::from_millis(105));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(105));
+        cx.run_frame();
         assert_deltas_approx_eq(&[0.0, 0.105]);
 
-        cx.executor().advance_clock(Duration::from_millis(105));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(105));
+        cx.run_frame();
         assert_deltas_approx_eq(&[0.0, 0.105, 0.21]);
+    }
+
+    #[gpui::test]
+    fn test_caps_too_low_for_the_clock_never_schedule_a_render(cx: &mut TestAppContext) {
+        // One interval overflows `Instant`, one overflows `Duration` and one is infinite.
+        for max_fps in [1e-19, 1e-20, f32::from_bits(1)] {
+            let capped = one_second().repeat().with_max_fps(max_fps);
+            let (deltas, window) = open_test_window_with_animations(cx, vec![capped]);
+            assert_eq!(simulate_next_frame(&window, cx), 0);
+            cx.advance_clock(Duration::from_secs(60 * 60));
+            cx.run_frame();
+            assert_eq!(*deltas.borrow(), [0.0], "max_fps: {max_fps}");
+        }
     }
 
     #[gpui::test]
@@ -1014,12 +981,13 @@ mod tests {
         let chain = [0.5, 2.0].map(|max_fps| one_second().with_max_fps(max_fps));
         let (deltas, window) = open_test_window_with_animations(cx, chain.to_vec());
         // The first animation finishes on a render that its cap didn't schedule.
-        cx.executor().advance_clock(Duration::from_millis(1750));
+        cx.advance_clock(Duration::from_millis(1750));
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_frame();
         // The second starts on the next frame, and its cap counts from there.
         assert_eq!(simulate_next_frame(&window, cx), 1);
-        cx.executor().advance_clock(Duration::from_millis(500));
-        cx.run_until_parked();
+        cx.advance_clock(Duration::from_millis(500));
+        cx.run_frame();
         assert_eq!(*deltas.borrow(), [0.0, 1.0, 0.0, 0.5]);
     }
 
@@ -1029,16 +997,20 @@ mod tests {
         let (deltas, window) = open_test_window_with_animations(cx, capped(0.1));
 
         // Four renders a second from 250 ms on must not wait for the ten-second one.
-        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.advance_clock(Duration::from_millis(250));
         window
             .update(cx, |view, _, _| view.animations = capped(4.0))
             .unwrap();
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
-        cx.executor().advance_clock(Duration::from_millis(125));
+        cx.run_frame();
+        cx.advance_clock(Duration::from_millis(125));
         // Rendering again before the next capped render neither moves it nor adds another.
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
-        cx.executor().advance_clock(Duration::from_millis(250));
-        cx.run_until_parked();
+        cx.run_frame();
+        cx.advance_clock(Duration::from_millis(125));
+        cx.run_frame();
+        cx.advance_clock(Duration::from_millis(125));
+        cx.run_frame();
         assert_eq!(*deltas.borrow(), [0.0, 0.25, 0.375, 0.5]);
     }
 
@@ -1047,15 +1019,18 @@ mod tests {
         // Mount 30 ms into a step, after months on the shared clock. A seventh of a
         // second isn't a whole number of nanoseconds, and floats misplace its steps.
         let uptime = Duration::from_secs(300 * 24 * 60 * 60) + Duration::from_millis(30);
-        cx.executor().advance_clock(uptime);
+        cx.advance_clock(uptime);
         let sevenths = one_second().repeat_synced().with_steps(7);
         let (rendered_deltas, window) = open_test_window_with_animations(cx, vec![sevenths]);
         assert_eq!(simulate_next_frame(&window, cx), 0);
 
         // Rendering again within a step doesn't schedule the next step twice.
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
-        cx.executor().advance_clock(Duration::from_secs(1));
-        cx.run_until_parked();
+        cx.run_frame();
+        for _ in 0..7 {
+            cx.advance_clock(Duration::from_secs(1) / 7);
+            cx.run_frame();
+        }
         let steps = [0, 0, 1, 2, 3, 4, 5, 6, 0].map(|step| step as f32 / 7.0);
         assert_eq!(*rendered_deltas.borrow(), steps);
     }
@@ -1067,10 +1042,16 @@ mod tests {
         let capped = one_second().with_max_fps(0.1);
         let chain = vec![quarters.clone().with_max_fps(0.1), capped];
         let (chained, window) = open_test_window_with_animations(cx, chain);
-        let (repeating, _window) = open_test_window_with_animations(cx, vec![quarters.repeat()]);
+        let (repeating, repeating_window) =
+            open_test_window_with_animations(cx, vec![quarters.repeat()]);
 
-        cx.executor().advance_clock(Duration::from_millis(1500));
-        cx.run_until_parked();
+        for step in 1..=6 {
+            cx.advance_clock(Duration::from_millis(250));
+            if step <= 4 {
+                simulate_next_frame(&window, cx);
+            }
+            simulate_next_frame(&repeating_window, cx);
+        }
         assert_eq!(*chained.borrow(), [0.0, 0.25, 0.5, 0.75, 1.0]);
         assert_eq!(*repeating.borrow(), [0.0, 0.25, 0.5, 0.75, 0.0, 0.25, 0.5]);
 
@@ -1085,7 +1066,7 @@ mod tests {
         let (rendered_deltas, window) = open_test_window_with_animations(cx, slow);
 
         // Ten steps a second from 100 ms on must not wait for the one-second step.
-        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.advance_clock(Duration::from_millis(100));
         let fast = vec![one_second().repeat().with_steps(10)];
         window
             .update(cx, |view, _, cx| {
@@ -1093,11 +1074,14 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_frame();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_frame();
         // Rendering again within the new step doesn't schedule the next one twice.
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
-        cx.executor().advance_clock(Duration::from_millis(100));
-        cx.run_until_parked();
+        cx.run_frame();
+        cx.advance_clock(Duration::from_millis(100));
+        cx.run_frame();
         assert_eq!(*rendered_deltas.borrow(), [0.0, 0.1, 0.2, 0.2, 0.3]);
     }
 
@@ -1105,18 +1089,53 @@ mod tests {
     fn test_chain_can_get_shorter_after_a_hand_off(cx: &mut TestAppContext) {
         let chain = vec![one_second(), one_second()];
         let (rendered_deltas, window) = open_test_window_with_animations(cx, chain);
-        cx.executor().advance_clock(Duration::from_millis(1500));
+        cx.advance_clock(Duration::from_millis(1500));
         assert_eq!(simulate_next_frame(&window, cx), 1);
 
-        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.advance_clock(Duration::from_millis(250));
         window
             .update(cx, |view, _, cx| {
                 view.animations = vec![one_second()];
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
+        cx.run_frame();
         assert_eq!(rendered_deltas.borrow().last(), Some(&0.25));
+    }
+
+    #[gpui::test]
+    fn test_zero_duration_animation_renders_once(cx: &mut TestAppContext) {
+        let instant = || Animation::new(Duration::ZERO);
+        for (animation, expected) in [
+            (instant(), 1.0),
+            (instant().with_steps(4), 1.0),
+            (instant().with_max_fps(10.), 1.0),
+            (instant().repeat(), 0.0),
+            (instant().repeat_synced(), 0.0),
+            (instant().repeat().with_max_fps(10.), 0.0),
+        ] {
+            let (rendered_deltas, window) = open_test_window_with_animations(cx, vec![animation]);
+            assert_eq!(*rendered_deltas.borrow(), [expected]);
+            assert_eq!(simulate_next_frame(&window, cx), 0);
+
+            cx.advance_clock(Duration::from_millis(105));
+            cx.run_frame();
+            assert_eq!(*rendered_deltas.borrow(), [expected]);
+        }
+    }
+
+    #[gpui::test]
+    fn test_zero_duration_animation_hands_off_to_the_next(cx: &mut TestAppContext) {
+        let (rendered_deltas, window) = open_test_window_with_animations(
+            cx,
+            vec![Animation::new(Duration::ZERO), one_second()],
+        );
+        assert_eq!(*rendered_deltas.borrow(), vec![1.0]);
+
+        assert!(simulate_next_frame(&window, cx) > 0);
+        cx.advance_clock(Duration::from_millis(500));
+        assert!(simulate_next_frame(&window, cx) > 0);
+        assert_eq!(*rendered_deltas.borrow(), vec![1.0, 0.0, 0.5]);
     }
 
     #[gpui::test]
@@ -1136,7 +1155,7 @@ mod tests {
 
         assert_eq!(*first_deltas.borrow(), vec![0.0]);
 
-        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.advance_clock(Duration::from_millis(250));
         simulate_next_frame(&window, cx);
         assert_eq!(*first_deltas.borrow(), vec![0.0, 0.25]);
 
@@ -1148,8 +1167,8 @@ mod tests {
                 cx.notify();
             })
             .unwrap();
-        cx.run_until_parked();
-        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_frame();
+        cx.advance_clock(Duration::from_millis(250));
         simulate_next_frame(&window, cx);
 
         assert_eq!(*second_deltas.borrow().last().unwrap(), 0.5);
@@ -1160,14 +1179,13 @@ mod tests {
         assert!(second_deltas.borrow().iter().all(|delta| *delta > 0.0));
 
         // The phase wraps around each full cycle.
-        cx.executor().advance_clock(Duration::from_millis(2250));
+        cx.advance_clock(Duration::from_millis(2250));
         simulate_next_frame(&window, cx);
         assert_eq!(*first_deltas.borrow().last().unwrap(), 0.75);
 
         // Sub-second precision survives months of uptime: converting the raw
         // elapsed time to f32 would round 0.25 away entirely.
-        cx.executor()
-            .advance_clock(Duration::from_secs(300 * 24 * 60 * 60) + Duration::from_millis(500));
+        cx.advance_clock(Duration::from_secs(300 * 24 * 60 * 60) + Duration::from_millis(500));
         simulate_next_frame(&window, cx);
         assert_eq!(*first_deltas.borrow().last().unwrap(), 0.25);
     }
@@ -1181,5 +1199,190 @@ mod tests {
 
         assert_eq!(simulate_next_frame(&window, cx), 0);
         assert_eq!(*rendered_deltas.borrow(), vec![0.0]);
+    }
+
+    struct EmptyAnimationsTestView {
+        animations: Vec<Animation>,
+        rendered_deltas: Rc<RefCell<Vec<(usize, f32)>>>,
+        painted_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    }
+
+    impl Render for EmptyAnimationsTestView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let rendered_deltas = self.rendered_deltas.clone();
+            let painted_bounds = self.painted_bounds.clone();
+            div().size_full().child(
+                div()
+                    .w(px(40.))
+                    .h(px(20.))
+                    .child(
+                        canvas(
+                            |bounds, _, _| bounds,
+                            move |_bounds, prepainted_bounds, _, _| {
+                                painted_bounds.borrow_mut().push(prepainted_bounds);
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .with_animations(
+                        "empty-animations",
+                        self.animations.clone(),
+                        move |this, ix, delta| {
+                            rendered_deltas.borrow_mut().push((ix, delta));
+                            this
+                        },
+                    ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_empty_animations_renders_element_unmodified(cx: &mut TestAppContext) {
+        for reduce_motion in [false, true] {
+            cx.update(|cx| cx.set_reduce_motion(reduce_motion));
+            let rendered_deltas = Rc::new(RefCell::new(Vec::new()));
+            let painted_bounds = Rc::new(RefCell::new(Vec::new()));
+            let window = cx.open_window(size(px(100.), px(100.)), {
+                let rendered_deltas = rendered_deltas.clone();
+                let painted_bounds = painted_bounds.clone();
+                move |_, _| EmptyAnimationsTestView {
+                    animations: Vec::new(),
+                    rendered_deltas,
+                    painted_bounds,
+                }
+            });
+            cx.run_until_parked();
+
+            assert!(rendered_deltas.borrow().is_empty());
+            assert_eq!(painted_bounds.borrow().len(), 1);
+            assert_eq!(painted_bounds.borrow()[0].size, size(px(40.), px(20.)));
+            assert_eq!(simulate_next_frame(&window, cx), 0);
+        }
+    }
+
+    #[gpui::test]
+    fn test_empty_animations_transitions_on_same_element_id(cx: &mut TestAppContext) {
+        let rendered_deltas = Rc::new(RefCell::new(Vec::new()));
+        let painted_bounds = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.open_window(size(px(100.), px(100.)), {
+            let rendered_deltas = rendered_deltas.clone();
+            let painted_bounds = painted_bounds.clone();
+            move |_, _| EmptyAnimationsTestView {
+                animations: Vec::new(),
+                rendered_deltas,
+                painted_bounds,
+            }
+        });
+        cx.run_until_parked();
+        assert!(rendered_deltas.borrow().is_empty());
+        assert_eq!(painted_bounds.borrow().len(), 1);
+        assert_eq!(simulate_next_frame(&window, cx), 0);
+
+        // Transition from empty to a two-animation chain on the same element ID.
+        cx.advance_clock(Duration::from_millis(500));
+        window
+            .update(cx, |view, _, cx| {
+                view.animations = vec![one_second(), one_second()];
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_frame();
+        assert_eq!(*rendered_deltas.borrow(), vec![(0, 0.0)]);
+        assert_eq!(painted_bounds.borrow().len(), 2);
+
+        // Advance into the second animation so persisted animation_ix == 1.
+        cx.advance_clock(Duration::from_millis(1500));
+        assert_eq!(simulate_next_frame(&window, cx), 1);
+        assert_eq!(simulate_next_frame(&window, cx), 1);
+        assert_eq!(
+            *rendered_deltas.borrow(),
+            vec![(0, 0.0), (0, 1.0), (1, 0.0)]
+        );
+
+        // Transition from non-empty (animation_ix == 1) back to empty.
+        window
+            .update(cx, |view, _, cx| {
+                view.animations = Vec::new();
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_frame();
+        assert_eq!(
+            *rendered_deltas.borrow(),
+            vec![(0, 0.0), (0, 1.0), (1, 0.0)]
+        );
+        assert_eq!(painted_bounds.borrow().len(), 5);
+        assert_eq!(simulate_next_frame(&window, cx), 0);
+
+        // Transition from empty back to non-empty starts fresh at index 0, delta 0.
+        cx.advance_clock(Duration::from_millis(500));
+        window
+            .update(cx, |view, _, cx| {
+                view.animations = vec![one_second()];
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_frame();
+        assert_eq!(
+            *rendered_deltas.borrow(),
+            vec![(0, 0.0), (0, 1.0), (1, 0.0), (0, 0.0)]
+        );
+        cx.advance_clock(Duration::from_millis(500));
+        assert_eq!(simulate_next_frame(&window, cx), 1);
+        assert_eq!(
+            *rendered_deltas.borrow(),
+            vec![(0, 0.0), (0, 1.0), (1, 0.0), (0, 0.0), (0, 0.5)]
+        );
+
+        // Transition from a capped animation with a pending wake timer to empty
+        // cancels the wake timer and stops rendering deltas.
+        window
+            .update(cx, |view, _, cx| {
+                view.animations = vec![one_second().repeat().with_max_fps(2.0)];
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_frame();
+        let deltas_before_clearing = rendered_deltas.borrow().len();
+
+        window
+            .update(cx, |view, _, cx| {
+                view.animations = Vec::new();
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_frame();
+        let paints_after_clearing = painted_bounds.borrow().len();
+
+        cx.advance_clock(Duration::from_secs(2));
+        cx.run_frame();
+        assert_eq!(rendered_deltas.borrow().len(), deltas_before_clearing);
+        assert_eq!(painted_bounds.borrow().len(), paints_after_clearing);
+        assert_eq!(simulate_next_frame(&window, cx), 0);
+
+        // Transitioning between non-empty and empty also works with reduce_motion.
+        cx.update(|cx| cx.set_reduce_motion(true));
+        window
+            .update(cx, |view, _, cx| {
+                view.animations = vec![one_second()];
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_frame();
+        assert_eq!(rendered_deltas.borrow().last(), Some(&(0, 1.0)));
+
+        let deltas_with_reduce_motion = rendered_deltas.borrow().len();
+        window
+            .update(cx, |view, _, cx| {
+                view.animations = Vec::new();
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_frame();
+        assert_eq!(rendered_deltas.borrow().len(), deltas_with_reduce_motion);
+        assert_eq!(
+            painted_bounds.borrow().last().map(|b| b.size),
+            Some(size(px(40.), px(20.)))
+        );
     }
 }
