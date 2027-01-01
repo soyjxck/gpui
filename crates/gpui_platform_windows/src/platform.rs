@@ -291,10 +291,7 @@ impl WindowsPlatform {
         let disable_direct_composition = std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION")
             .is_ok_and(|value| value == "true" || value == "1");
         #[cfg(feature = "d3d11")]
-        let d3d11_adapter = match std::env::var("GPUI_WINDOWS_RENDERER").as_deref() {
-            Ok("warp") => D3D11Adapter::Warp,
-            _ => D3D11Adapter::PreferHardware,
-        };
+        let renderer = std::env::var("GPUI_WINDOWS_RENDERER").ok();
         let foreground_executor = inner.foreground.executor().clone();
         let system_notifications =
             SystemNotificationState::new(foreground_executor.background_executor());
@@ -313,12 +310,14 @@ impl WindowsPlatform {
             power_saving_notification: RefCell::new(None),
             disable_direct_composition,
             #[cfg(feature = "d3d11")]
-            d3d11_adapter,
-            #[cfg(feature = "windows-wgpu")]
-            native: match d3d11_adapter {
-                D3D11Adapter::Warp => None,
-                D3D11Adapter::PreferHardware => crate::graphics::native::NativeSession::requested(),
+            d3d11_adapter: match renderer.as_deref() {
+                Some("warp") => D3D11Adapter::Warp,
+                _ => D3D11Adapter::PreferHardware,
             },
+            #[cfg(feature = "windows-wgpu")]
+            native: renderer
+                .as_deref()
+                .and_then(crate::graphics::native::NativeSession::from_preference),
             has_package_identity: has_package_identity(),
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(system_notifications),

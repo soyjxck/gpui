@@ -122,7 +122,8 @@ def run(args, api):
         assert api == "d3d11"
         env.pop("EXPECT_API", None)
     else:
-        env["EXPECT_API"] = "d3d11" if args.transparent and api != "warp" else api
+        expected = "gl" if api == "opengl" else api
+        env["EXPECT_API"] = "d3d11" if args.transparent and api != "warp" else expected
     if args.transparent:
         env["PROBE_TRANSPARENT"] = "1"
     if args.verify:
@@ -187,7 +188,7 @@ def run(args, api):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("apis", nargs="+", choices=["d3d11", "warp", "vulkan", "dx12"])
+    parser.add_argument("apis", nargs="+", choices=["d3d11", "warp", "vulkan", "dx12", "gl", "opengl"])
     parser.add_argument("--exe", default="target/release/examples/window_frames.exe")
     parser.add_argument("--frames", type=int, default=300)
     parser.add_argument("--repeat", type=int, default=1)

@@ -1371,7 +1371,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn is_subpixel_rendering_supported(&self) -> bool {
-        true
+        self.state.renderer.borrow().supports_subpixel_rendering()
     }
 
     fn get_title(&self) -> String {
@@ -5382,8 +5382,21 @@ mod tests {
     }
 
     #[cfg(all(feature = "windows-wgpu", feature = "test-support"))]
+    fn check_native_adapter(specs: &gpui::GpuSpecs) -> anyhow::Result<()> {
+        let expected = match std::env::var("GPUI_WINDOWS_RENDERER")?.as_str() {
+            "dx12" => "dx12:",
+            "vulkan" => "vulkan:",
+            "gl" | "opengl" => "gl:",
+            value => anyhow::bail!("expected a Windows wgpu renderer, got {value:?}"),
+        };
+        anyhow::ensure!(specs.driver_name.starts_with(expected));
+        anyhow::ensure!(expected == "gl:" || !specs.is_software_emulated);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "windows-wgpu", feature = "test-support"))]
     #[test]
-    #[ignore = "requires a Windows desktop and GPUI_WINDOWS_RENDERER=vulkan or dx12"]
+    #[ignore = "requires a Windows desktop and GPUI_WINDOWS_RENDERER=vulkan, dx12 or gl"]
     fn native_window_falls_back_after_surface_failure() -> anyhow::Result<()> {
         use std::rc::Rc;
         let mut platform = crate::WindowsPlatform::new(false)?;
@@ -5411,7 +5424,7 @@ mod tests {
 
     #[cfg(all(feature = "windows-wgpu", feature = "test-support"))]
     #[test]
-    #[ignore = "requires a Windows desktop and GPUI_WINDOWS_RENDERER=vulkan or dx12"]
+    #[ignore = "requires a Windows desktop and GPUI_WINDOWS_RENDERER=vulkan, dx12 or gl"]
     fn native_window_recovers_while_idle_in_mixed_session() -> anyhow::Result<()> {
         use super::GraphicsRenderer;
         use gpui::{AppContext, Empty, WindowBackgroundAppearance, WindowBounds, WindowOptions};
@@ -5434,8 +5447,6 @@ mod tests {
             }
         }
 
-        let expected = std::env::var("GPUI_WINDOWS_RENDERER")?;
-        anyhow::ensure!(matches!(expected.as_str(), "dx12" | "vulkan"));
         let platform = Rc::new(crate::WindowsPlatform::new(false)?);
         inspect_window_on(
             platform.clone(),
@@ -5487,24 +5498,19 @@ mod tests {
                 };
                 anyhow::ensure!(!native.renderer.device_lost());
                 anyhow::ensure!(Rc::ptr_eq(&atlas, &renderer.sprite_atlas()));
-                let specs = native.specs().unwrap();
-                anyhow::ensure!(!specs.is_software_emulated);
-                anyhow::ensure!(specs.driver_name.starts_with(&format!("{expected}:")));
-                Ok(())
+                check_native_adapter(&native.specs().unwrap())
             },
         )?
     }
 
     #[cfg(all(feature = "windows-wgpu", feature = "test-support"))]
     #[test]
-    #[ignore = "requires a Windows desktop and GPUI_WINDOWS_RENDERER=vulkan or dx12"]
+    #[ignore = "requires a Windows desktop and GPUI_WINDOWS_RENDERER=vulkan, dx12 or gl"]
     fn native_window_recovers_on_requested_adapter() -> anyhow::Result<()> {
         use super::GraphicsRenderer;
         use gpui::{DrawOutcome, Scene, WindowBounds};
         use std::rc::Rc;
 
-        let expected = std::env::var("GPUI_WINDOWS_RENDERER")?;
-        anyhow::ensure!(matches!(expected.as_str(), "dx12" | "vulkan"));
         let platform = Rc::new(crate::WindowsPlatform::new(false)?);
         inspect_window_on(
             platform.clone(),
@@ -5517,14 +5523,16 @@ mod tests {
                     anyhow::bail!("unexpected D3D11 fallback");
                 };
                 let specs = native.specs().unwrap();
-                anyhow::ensure!(specs.driver_name.starts_with(&format!("{expected}:")));
-                anyhow::ensure!(!specs.is_software_emulated);
+                check_native_adapter(&specs)?;
                 let atlas = native.renderer.sprite_atlas().clone();
                 let scene = Scene::default();
                 native.simulate_device_loss();
                 anyhow::ensure!(native.draw(&scene)? == DrawOutcome::Deferred);
                 anyhow::ensure!(Rc::ptr_eq(&atlas, native.renderer.sprite_atlas()));
-                anyhow::ensure!(native.specs().unwrap().device_name == specs.device_name);
+                let recovered = native.specs().unwrap();
+                check_native_adapter(&recovered)?;
+                anyhow::ensure!(recovered.device_name == specs.device_name);
+                anyhow::ensure!(recovered.is_software_emulated == specs.is_software_emulated);
                 native
                     .renderer
                     .render_to_image(&scene, gpui::WindowBackgroundAppearance::Opaque)?;

@@ -22,7 +22,7 @@ If WARP itself cannot initialize, device creation returns an error.
 The setting applies to windows. Offscreen D3D11 rendering still tries
 hardware first.
 
-## Vulkan and Direct3D 12
+## Vulkan, Direct3D 12 and OpenGL
 
 With GPUI checked out next to your application, enable the feature on the
 platform dependency.
@@ -36,13 +36,18 @@ gpui_platform = { path = "../gpui/crates/gpui_platform", features = ["windows-wg
 Set the process environment before creating the application.
 
 ```powershell
-$env:GPUI_WINDOWS_RENDERER = 'vulkan' # or 'dx12' or 'd3d11'
+$env:GPUI_WINDOWS_RENDERER = 'vulkan' # or 'dx12', 'gl', 'd3d11'
 cargo run --release
 ```
 
-Vulkan and DX12 require the feature. Without it, those requests use D3D11.
-Unknown values also use D3D11. The wgpu paths use a single backend,
-DirectWrite settings and dual-source blending. The first opaque window creates
+Vulkan, DX12 and OpenGL require the feature. Without it, those requests use
+D3D11. Unknown values also use D3D11. Each wgpu request selects one backend and
+uses the system DirectWrite settings. Vulkan and DX12 require a hardware
+adapter with dual-source blending. OpenGL (`gl` or `opengl`) uses the
+installed WGL driver, which may render in software. If dual-source blending
+is unavailable, text uses grayscale antialiasing. GPUI creates the OpenGL
+pipelines at startup so that a GLSL compile or link error can trigger the
+same fallback as an unavailable driver. The first opaque window creates
 the device. Later opaque windows share it. If creating the native renderer
 fails, GPUI retries with D3D11 on a fresh HWND. Check your `log` output for
 the reason. Other window creation errors propagate to the caller. Inspect
@@ -55,12 +60,12 @@ if let Some(gpu) = window.gpu_specs() {
 }
 ```
 
-The driver name starts with `vulkan:`, `dx12:` or `d3d11:`. Both hardware
+The driver name starts with `vulkan:`, `dx12:`, `gl:` or `d3d11:`. Both hardware
 D3D11 and WARP report `d3d11:`. For WARP require `is_software_emulated == true`.
 The device name typically reads `Microsoft Basic Render Driver`. For hardware
 tests require the requested prefix and reject `is_software_emulated`.
 
-Use an opaque window for Vulkan and DX12. In-scene liquid glass works on
+Use an opaque window for Vulkan, DX12 and OpenGL. In-scene liquid glass works on
 opaque windows. For desktop transparency, blur or Mica, set `window_background`
 when opening the window. GPUI keeps those windows on the D3D11 composition
 path. Switching an existing wgpu HWND to non-opaque at runtime logs a warning
@@ -80,8 +85,8 @@ one workload at a time and leave the display and power settings unchanged.
 cargo tree -p gpui_platform --features bench-support,windows-wgpu -e normal,build,dev,features | Select-String 'test-support'
 cargo build --release -p gpui_platform --example window_frames --features bench-support,windows-wgpu
 python script/windows-frames.py --frames 1 d3d11 vulkan dx12
-python script/windows-frames.py --frames 60 --verify d3d11 vulkan dx12
-python script/windows-frames.py --frames 60 --transparent --verify vulkan dx12
+python script/windows-frames.py --frames 60 --verify d3d11 vulkan dx12 gl
+python script/windows-frames.py --frames 60 --transparent --verify vulkan dx12 gl
 python script/windows-frames.py --repeat 3 --gpu d3d11 vulkan dx12
 ```
 
@@ -140,7 +145,7 @@ Vulkan frames. See [Albedo measurements](ALBEDO.md) for the comparison.
 Run the hardware recovery tests independently of benchmarks.
 
 ```powershell
-foreach ($api in 'vulkan','dx12') {
+foreach ($api in 'vulkan','dx12','gl') {
     $env:GPUI_WINDOWS_RENDERER = $api
     cargo test -p gpui_platform_windows --features windows-wgpu,test-support --lib native_window_ -- --ignored --test-threads=1
     if ($LASTEXITCODE) { throw "Failed on $api" }
