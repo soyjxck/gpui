@@ -2617,6 +2617,7 @@ dependencies = [
 name = "gpui_renderer_wgpu"
 version = "0.3.0"
 dependencies = [
+ "android_system_properties",
  "anyhow",
  "bytemuck",
  "cosmic-text",

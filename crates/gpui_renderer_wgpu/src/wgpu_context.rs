@@ -498,9 +498,26 @@ impl WgpuContext {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
+        let flags = wgpu::InstanceFlags::default();
+        #[cfg(target_os = "android")]
+        let flags = {
+            // The Android 16 emulator's ranchu Vulkan driver crashes in
+            // vk_common_SetDebugUtilsObjectNameEXT during device creation.
+            // Keep validation and leave hardware devices' labels intact.
+            if flags.contains(wgpu::InstanceFlags::DEBUG)
+                && android_system_properties::AndroidSystemProperties::new()
+                    .get("ro.hardware.vulkan")
+                    .as_deref()
+                    == Some("ranchu")
+            {
+                flags - wgpu::InstanceFlags::DEBUG
+            } else {
+                flags
+            }
+        };
         wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
-            flags: wgpu::InstanceFlags::default(),
+            flags,
             backend_options: wgpu::BackendOptions::default(),
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display,
