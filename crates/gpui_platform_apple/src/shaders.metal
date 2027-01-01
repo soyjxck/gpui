@@ -130,7 +130,7 @@ kernel void backdrop_blur(constant BlurParams &params [[buffer(0)]],
 fragment float4 backdrop_fragment(
     float4 position [[position]],
     constant Backdrop &panel [[buffer(BackdropInputIndex_Backdrop)]],
-    constant uint &scale [[buffer(BackdropInputIndex_BlurScale)]],
+    constant SnapshotParams &snapshot [[buffer(BackdropInputIndex_Snapshot)]],
     texture2d<float> scene [[texture(0)]],
     texture2d<float> blurred [[texture(1)]]) {
   float2 p = position.xy;
@@ -145,7 +145,9 @@ fragment float4 backdrop_fragment(
   float u = saturate(1.0 - depth / lens.rim_width);
   float bend = liquid ? 1.0 - sqrt(max(0.0, 1.0 - u * u)) : 1.0 - interior;
   float2 offset = -field.normal * lens.displacement * bend;
-  float2 uv = p + offset;
+  uint scale = snapshot.scale;
+  float2 origin(snapshot.left, snapshot.top);
+  float2 uv = (p + offset) - origin;
   float4 color = scene.sample(glass_sampler, uv);
   if (lens.dispersion > 0.0 && bend > 0.0) {
     float2 spread = offset * lens.dispersion;
@@ -175,7 +177,8 @@ fragment float4 backdrop_fragment(
     float shine = panel.highlight * (0.09 + 0.91 * facing) * rim;
     color.rgb = mix(color.rgb, float3(color.a), saturate(shine));
   }
-  return mix(scene.read(uint2(p)), color, coverage);
+  if (coverage >= 1.0) return color;
+  return mix(scene.read(uint2(p - origin)), color, coverage);
 }
 
 struct QuadFragmentInput {
@@ -205,7 +208,7 @@ vertex QuadFragmentInput quad_vertex(
     [[buffer(GlobalInputIndex_ViewportSize)]],
     constant QuadParams &params [[buffer(GlobalInputIndex_QuadParams)]]) {
   Quad quad = quads[quad_id];
-  if (params.cull_opaque && is_opaque_rectangle(quad)) {
+  if (quad_id < params.opaque_prefix && is_opaque_rectangle(quad)) {
     QuadFragmentInput culled = {};
     culled.position = CULLED_POSITION;
     return culled;

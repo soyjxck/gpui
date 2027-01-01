@@ -43,11 +43,15 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: Use `Scene::opaque_quad_prefix_len` to find quads eligible for the opaque pass before the first backdrop.
 - gpui: Refract the live scene behind rounded panels with `Styled::backdrop_refraction` or `Window::paint_backdrop`.
 - gpui: Add curved bevels, highlights and adaptive blur with `Styled::liquid_glass`. Merge up to four rounded shapes per surface with `Window::paint_liquid_glass`.
 - gpui: Tune springs with `SpringConfig::from_response` or use the `PRESS` and `SMOOTH` presets adapted from Mohammad Amara’s rust-glass.
 
 ### Changed
+
+- gpui: Select the next draw batch in a single scan. Metal, Direct3D 11 and wgpu now skip occluded pixels behind the first backdrop.
+- gpui_platform_apple: Size temporary glass textures to the sampled area and render independent adjacent panels in one pass.
 
 ### Fixed
 

@@ -65,9 +65,9 @@ struct GlobalParams {
     path_paint_base: u32,
     path_curve_base: u32,
     depth_scale: f32,
-    quad_count: u32,
+    opaque_prefix: u32,
     premultiplied_alpha: u32,
-    opaque_prepass: u32,
+    _pad: u32,
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -1515,17 +1515,18 @@ impl WgpuRendererCore {
                     scene.polychrome_sprites.len(),
                 )
             })?;
-        // A prepass would expose future opaque rectangles to earlier filters.
-        let opaque_prepass = scene.backdrops.is_empty();
+        // Later quads must not occlude the image sampled by the first panel.
+        // Depth still uses indices in the full scene, on both transports.
+        let opaque_prefix = scene.opaque_quad_prefix_len();
         let depth_scale = quad_depth_scale(scene.quads.len());
         let globals = GlobalParams {
             viewport_size: [size.width.0 as f32, size.height.0 as f32],
             path_paint_base: instance_bindings.path_tiles.paint_base,
             path_curve_base: instance_bindings.path_tiles.curve_base,
             depth_scale,
-            quad_count: scene.quads.len() as u32,
+            opaque_prefix: opaque_prefix as u32,
             premultiplied_alpha: self.resources().pipelines.premultiplied_alpha as u32,
-            opaque_prepass: opaque_prepass as u32,
+            _pad: 0,
         };
         self.resources().queue.write_buffer(
             &self.resources().globals_buffer,
@@ -1534,7 +1535,7 @@ impl WgpuRendererCore {
         );
         self.prepare_texture_bind_groups(scene);
         self.ensure_depth_texture(size);
-        let backdrops = if opaque_prepass {
+        let backdrops = if scene.backdrops.is_empty() {
             self.backdrop_target = None;
             self.backdrop_snapshot = None;
             self.backdrop_blur = [None, None];
@@ -1576,14 +1577,12 @@ impl WgpuRendererCore {
                 wgpu::LoadOp::Clear(clear_color),
                 &mut queries,
             );
-            if opaque_prepass {
-                self.draw_instances(
-                    &instance_bindings.quads,
-                    &self.resources().pipelines.opaque_quads,
-                    instance_range(0..scene.quads.len()),
-                    &mut pass,
-                );
-            }
+            self.draw_instances(
+                &instance_bindings.quads,
+                &self.resources().pipelines.opaque_quads,
+                instance_range(0..opaque_prefix),
+                &mut pass,
+            );
 
             let viewport_width = size.width.0 as f32;
             let viewport_height = size.height.0 as f32;
@@ -3332,6 +3331,46 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
+    fn opaque_prepass_stops_at_the_first_backdrop_on_both_transports() -> anyhow::Result<()> {
+        let (context, format) = WgpuContext::new_headless()?;
+        for use_texture in [context.uses_texture_instance_data(), true] {
+            let mut renderer = WgpuHeadlessRenderer::from_context(
+                context.clone(),
+                format,
+                wgpu::CompositeAlphaMode::Opaque,
+                use_texture,
+            );
+            // An offscreen first panel can leave an empty prepass or split
+            // the quads between two passes. All three cases must look alike.
+            for prefix in [0, 1, 3] {
+                let mut scene = Scene::default();
+                let quads = [
+                    solid_quad(0., 0., 64., 40., gpui::red()),
+                    solid_quad(8., 0., 24., 40., gpui::white().opacity(0.5)),
+                    solid_quad(24., 0., 8., 40., gpui::blue()),
+                ];
+                for (index, quad) in quads.into_iter().enumerate() {
+                    if index == prefix {
+                        scene.insert_primitive(glass_panel(80.));
+                    }
+                    scene.insert_primitive(quad);
+                }
+                scene.insert_primitive(glass_panel(16.));
+                scene.insert_primitive(solid_quad(24., 0., 8., 40., gpui::black()));
+                scene.finish();
+                assert_eq!(scene.opaque_quad_prefix_len(), prefix);
+                let image = renderer.render_scene_to_image(&scene, device_size(64, 40))?;
+                assert_pixel(&image, 16, 20, BLUE);
+                assert_pixel(&image, 10, 20, [255, 128, 128, 255]);
+                assert_pixel(&image, 26, 20, BLACK);
+                assert_pixel(&image, 63, 39, RED);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
     fn overlapping_backdrops_see_each_other_and_refresh_each_frame() -> anyhow::Result<()> {
         let mut renderer = WgpuHeadlessRenderer::new()?;
         for (color, expected) in [
@@ -3366,8 +3405,7 @@ mod tests {
             }
         }
 
-        // Returning to a plain frame must restore the opaque fast path and
-        // draw directly to the new target, without retaining the glass frame.
+        // Plain frames draw directly to the new target and release the glass frame.
         let mut plain = Scene::default();
         plain.insert_primitive(solid_quad(0., 0., 32., 32., gpui::blue()));
         plain.finish();
@@ -3711,7 +3749,7 @@ mod tests {
     }
 
     #[test]
-    fn backdrop_pipelines_translate_to_webgl2() -> anyhow::Result<()> {
+    fn backdrop_and_quad_pipelines_translate_to_webgl2() -> anyhow::Result<()> {
         use naga::{ShaderStage, back::glsl};
         let module = naga::front::wgsl::parse_str(WEBGL_SHADERS)?;
         let info = naga::valid::Validator::new(
@@ -3726,7 +3764,7 @@ mod tests {
             },
             ..Default::default()
         };
-        for name in ["blit", "backdrop", "backdrop_blur"] {
+        for name in ["blit", "backdrop", "backdrop_blur", "quad", "opaque_quad"] {
             for (prefix, shader_stage) in
                 [("vs", ShaderStage::Vertex), ("fs", ShaderStage::Fragment)]
             {

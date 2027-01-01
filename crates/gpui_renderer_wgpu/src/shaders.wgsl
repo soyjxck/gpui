@@ -82,9 +82,9 @@ struct GlobalParams {
     path_paint_base: u32,
     path_curve_base: u32,
     depth_scale: f32,
-    quad_count: u32,
+    opaque_prefix: u32,
     premultiplied_alpha: u32,
-    opaque_prepass: u32,
+    pad: u32,
 }
 
 struct GammaParams {
@@ -732,7 +732,7 @@ fn quad_depth(quad_id: u32) -> f32 {
     return saturate(f32(quad_id + 1u) * globals.depth_scale);
 }
 
-// Opaque rectangles are drawn by the opaque pass instead of the quad pass.
+// Only opaque rectangles before the first backdrop move to the opaque pass.
 fn is_opaque_rectangle(quad: Quad) -> bool {
     return quad.background.tag == 0u
         && quad.background.solid.a >= 1.0
@@ -755,7 +755,7 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     let quad = load_quad(instance_id);
 
     var out = QuadVarying();
-    if (globals.opaque_prepass != 0u && is_opaque_rectangle(quad)) {
+    if (instance_id < globals.opaque_prefix && is_opaque_rectangle(quad)) {
         out.position = CULLED_POSITION;
         return out;
     }
@@ -1151,7 +1151,7 @@ struct OpaqueQuadVarying {
 
 @vertex
 fn vs_opaque_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> OpaqueQuadVarying {
-    let quad_id = globals.quad_count - 1u - instance_id;
+    let quad_id = globals.opaque_prefix - 1u - instance_id;
     let quad = load_quad(quad_id);
 
     var out = OpaqueQuadVarying();

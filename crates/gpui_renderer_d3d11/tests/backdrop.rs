@@ -68,10 +68,11 @@ fn live_backdrops_sample_the_previous_draw_before_foreground_quads() -> Result<(
     let (_window, mut renderer) = test_renderer()?;
     // Change the source on the same target, then move it beyond the old
     // viewport to exercise the lifetime of the snapshot across a resize.
-    for (shift, color, expected) in [
-        (0, red(), [255, 0, 0, 255]),
-        (0, blue(), [0, 0, 255, 255]),
-        (64, red(), [255, 0, 0, 255]),
+    for (shift, color, expected, skip_first) in [
+        (0, red(), [255, 0, 0, 255], false),
+        (0, blue(), [0, 0, 255, 255], false),
+        (0, red(), [255, 0, 0, 255], true),
+        (64, red(), [255, 0, 0, 255], false),
     ] {
         let width = 64 + shift;
         renderer.resize(size(DevicePixels(width), DevicePixels(48)));
@@ -102,6 +103,16 @@ fn live_backdrops_sample_the_previous_draw_before_foreground_quads() -> Result<(
         let stripe = rect(x + 22., 0., 6., 48.);
         let mut scene = Scene::default();
         scene.insert_primitive(quad(screen, black()));
+        if skip_first {
+            // A clipped-out copy still ends the prepass. The source stripe
+            // must be drawn normally before the next lens samples it.
+            let bounds = rect(x + 80., 2., 12., 20.);
+            scene.insert_primitive(Backdrop {
+                bounds,
+                content_mask: ContentMask { bounds },
+                ..lens
+            });
+        }
         scene.insert_primitive(quad(stripe, color));
         scene.insert_primitive(lens);
         scene.insert_primitive(Backdrop {
@@ -111,6 +122,10 @@ fn live_backdrops_sample_the_previous_draw_before_foreground_quads() -> Result<(
         // A premature opaque pass would make both lenses sample white.
         scene.insert_primitive(quad(stripe, white()));
         scene.finish();
+        assert_eq!(
+            scene.opaque_quad_prefix_len(),
+            if skip_first { 1 } else { 2 }
+        );
 
         let image = renderer.render_to_image(&scene, WindowBackgroundAppearance::Opaque)?;
         let pixel = |x, y| image.get_pixel(shift as u32 + x, y).0;

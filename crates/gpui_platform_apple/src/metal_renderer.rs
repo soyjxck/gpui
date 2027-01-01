@@ -34,6 +34,7 @@ use objc2_metal::{
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 
 #[cfg(feature = "bench-support")]
 use std::collections::VecDeque;
@@ -744,12 +745,17 @@ impl MetalRenderer {
         let alpha = if self.opaque { 1. } else { 0. };
         let depth_texture = self.depth_texture_matching(texture)?;
 
-        // A prepass could leak later opaque quads into an earlier snapshot.
-        let prepass = scene.backdrops.is_empty();
+        let regions: SmallVec<[_; 4]> = scene
+            .backdrops
+            .iter()
+            .map(|panel| panel.sample_bounds(viewport_size).unwrap_or_default())
+            .collect();
+        let scratch = backdrop_extent(&regions, viewport_size);
+        let opaque_prefix = scene.opaque_quad_prefix_len();
         let depth_scale = quad_depth_scale(scene.quads.len());
         let quad_params = QuadParams {
             depth_scale,
-            cull_opaque: u32::from(prepass),
+            opaque_prefix: opaque_prefix as u32,
         };
         let begin_pass = |clear_color| {
             new_command_encoder_for_texture(
@@ -767,14 +773,13 @@ impl MetalRenderer {
             blue: 0.,
             alpha,
         }))?;
-        if prepass {
-            self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
-        }
+        self.draw_opaque_quads(opaque_prefix, instance_bindings, &command_encoder);
         command_encoder.setDepthStencilState(Some(&self.depth_test_state));
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
-        for batch in scene.batches() {
+        let mut batches = scene.batches().peekable();
+        while let Some(batch) = batches.next() {
             // Quad shaders assign each quad its own depth.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
             let (znear, zfar) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
@@ -793,19 +798,47 @@ impl MetalRenderer {
             });
 
             match batch {
-                PrimitiveBatch::Backdrops(range) => {
-                    for backdrop in &scene.backdrops[range] {
-                        let Some(region) = backdrop.sample_bounds(viewport_size) else {
-                            continue;
-                        };
-                        command_encoder.endEncoding();
-                        let snapshot = self.copy_backdrop(&command_buffer, texture, region)?;
-                        let blur =
-                            self.blur_backdrop(&command_buffer, &snapshot, region, backdrop)?;
-                        command_encoder = begin_pass(None)?;
-                        self.draw_backdrop(backdrop, &snapshot, &blur, &command_encoder);
-                        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+                PrimitiveBatch::Backdrops(mut range) => {
+                    // GPUI emits one panel per batch. Independent consecutive
+                    // lenses can share the blit and the render-pass restart.
+                    // An intersecting sample halo or intervening paint must
+                    // see the previous result, including its antialiased edge.
+                    let mut covered = regions[range.start];
+                    if covered.is_empty() {
+                        continue;
                     }
+                    while let Some(PrimitiveBatch::Backdrops(next)) = batches.peek() {
+                        let region = regions[next.start];
+                        if region.is_empty() || !independent_snapshots(covered, region) {
+                            break;
+                        }
+                        covered = covered.union(&region);
+                        range.end = next.end;
+                        batches.next();
+                    }
+                    command_encoder.endEncoding();
+                    let snapshot = self.copy_backdrops(
+                        &command_buffer,
+                        texture,
+                        scratch,
+                        &regions[range.clone()],
+                    )?;
+                    let mut blurs = SmallVec::<[_; 4]>::new();
+                    for i in range.clone() {
+                        let local =
+                            Bounds::new(regions[i].origin - scratch.origin, regions[i].size);
+                        blurs.push(self.blur_backdrop(
+                            &command_buffer,
+                            &snapshot,
+                            local,
+                            &scene.backdrops[i],
+                        )?);
+                    }
+                    command_encoder = begin_pass(None)?;
+                    for (backdrop, blur) in scene.backdrops[range].iter().zip(&blurs) {
+                        self.draw_backdrop(backdrop, &snapshot, blur, scratch, &command_encoder);
+                    }
+                    command_encoder.setDepthStencilState(Some(&self.depth_test_state));
                 }
                 PrimitiveBatch::Shadows(range) => {
                     self.draw_shadows(range, instance_bindings, &command_encoder)
@@ -867,26 +900,27 @@ impl MetalRenderer {
         Ok(command_buffer)
     }
 
-    // Keep screen-space coordinates in the scratch texture so bilinear clamp
-    // works at the window edges. Only the padded sampling region is copied.
-    fn copy_backdrop(
+    fn copy_backdrops(
         &mut self,
         command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
         target: &ProtocolObject<dyn MTLTexture>,
-        region: Bounds<DevicePixels>,
+        scratch: Bounds<DevicePixels>,
+        regions: &[Bounds<DevicePixels>],
     ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+        let width = scratch.size.width.0 as usize;
+        let height = scratch.size.height.0 as usize;
         let snapshot = if let Some(texture) = &self.backdrop_texture
-            && texture.width() == target.width()
-            && texture.height() == target.height()
+            && texture.width() == width
+            && texture.height() == height
             && texture.pixelFormat() == target.pixelFormat()
         {
             texture.clone()
         } else {
             let descriptor = MTLTextureDescriptor::new();
-            // SAFETY: The dimensions come from a texture already on this device.
+            // SAFETY: The nonempty region is bounded by the source texture.
             unsafe {
-                descriptor.setWidth(target.width());
-                descriptor.setHeight(target.height());
+                descriptor.setWidth(width);
+                descriptor.setHeight(height);
             }
             descriptor.setPixelFormat(target.pixelFormat());
             descriptor.setUsage(MTLTextureUsage::ShaderRead);
@@ -901,22 +935,29 @@ impl MetalRenderer {
         let encoder = command_buffer
             .blitCommandEncoder()
             .context("creating backdrop blit encoder")?;
-        let origin = MTLOrigin {
-            x: region.origin.x.0 as usize,
-            y: region.origin.y.0 as usize,
-            z: 0,
-        };
-        let size = MTLSize {
-            width: region.size.width.0 as usize,
-            height: region.size.height.0 as usize,
-            depth: 1,
-        };
-        // SAFETY: sample_bounds clips to the viewport. The two distinct
-        // single-sample textures share their format and dimensions.
-        unsafe {
-            encoder.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                target, 0, 0, origin, size, &snapshot, 0, 0, origin,
+        for region in regions {
+            let origin = MTLOrigin {
+                x: region.origin.x.0 as usize,
+                y: region.origin.y.0 as usize,
+                z: 0,
+            };
+            let size = MTLSize {
+                width: region.size.width.0 as usize,
+                height: region.size.height.0 as usize,
+                depth: 1,
+            };
+            let destination = MTLOrigin {
+                x: origin.x - scratch.left().0 as usize,
+                y: origin.y - scratch.top().0 as usize,
+                z: 0,
+            };
+            // SAFETY: Each region lies inside both the viewport and scratch
+            // bounds. These distinct single-sample textures share their format.
+            unsafe {
+                encoder.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                target, 0, 0, origin, size, &snapshot, 0, 0, destination,
             );
+            }
         }
         encoder.endEncoding();
         Ok(snapshot)
@@ -1007,11 +1048,16 @@ impl MetalRenderer {
         backdrop: &Backdrop,
         snapshot: &ProtocolObject<dyn MTLTexture>,
         blur: &ProtocolObject<dyn MTLTexture>,
+        scratch: Bounds<DevicePixels>,
         encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
     ) {
         encoder.setRenderPipelineState(&self.backdrops_pipeline_state);
         let slot = BackdropInputIndex::Backdrop as usize;
-        let scale = backdrop.blur_scale();
+        let params = SnapshotParams {
+            left: scratch.left().0 as u32,
+            top: scratch.top().0 as u32,
+            scale: backdrop.blur_scale(),
+        };
         let bytes = ptr::NonNull::from(backdrop).cast();
         let length = mem::size_of_val(backdrop);
         // SAFETY: Metal copies the repr(C) Backdrop defined in scene.h and
@@ -1022,9 +1068,9 @@ impl MetalRenderer {
             encoder.setFragmentTexture_atIndex(Some(snapshot), 0);
             encoder.setFragmentTexture_atIndex(Some(blur), 1);
             encoder.setFragmentBytes_length_atIndex(
-                ptr::NonNull::from(&scale).cast(),
-                mem::size_of_val(&scale),
-                BackdropInputIndex::BlurScale as usize,
+                ptr::NonNull::from(&params).cast(),
+                mem::size_of_val(&params),
+                BackdropInputIndex::Snapshot as usize,
             );
             encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
         }
@@ -1820,13 +1866,46 @@ enum GlobalInputIndex {
 #[repr(C)]
 struct QuadParams {
     depth_scale: f32,
-    cull_opaque: u32,
+    opaque_prefix: u32,
 }
 
 #[repr(C)]
 enum BackdropInputIndex {
     Backdrop = 2,
-    BlurScale = 3,
+    Snapshot = 3,
+}
+
+#[repr(C)]
+struct SnapshotParams {
+    left: u32,
+    top: u32,
+    scale: u32,
+}
+
+/// Quantize outwards to reuse textures during small motions. Aligning the
+/// origin to both blur grids preserves the sampling phase as panels move.
+/// Clipping at the viewport keeps hardware clamp-to-edge correct there.
+fn backdrop_extent(
+    regions: &[Bounds<DevicePixels>],
+    viewport: Size<DevicePixels>,
+) -> Bounds<DevicePixels> {
+    let area = regions
+        .iter()
+        .fold(Bounds::default(), |area, region| area.join(region));
+    let start = area.origin.map(|p| DevicePixels(p.0 & !63));
+    let end = area.bottom_right().map(|p| DevicePixels((p.0 + 63) & !63));
+    Bounds::from_corners(start, end).intersect(&Bounds::new(Default::default(), viewport))
+}
+
+/// Two copies must not write the same texel even on the coarsest blur grid.
+fn independent_snapshots(a: Bounds<DevicePixels>, b: Bounds<DevicePixels>) -> bool {
+    let cells = |r: Bounds<DevicePixels>| {
+        Bounds::from_corners(
+            r.origin.map(|p| DevicePixels(p.0 / 4)),
+            r.bottom_right().map(|p| DevicePixels((p.0 + 3) / 4)),
+        )
+    };
+    !cells(a).intersects(&cells(b))
 }
 
 #[repr(C)]
@@ -2111,6 +2190,86 @@ mod tests {
     }
 
     #[test]
+    fn cropped_snapshots_match_separate_passes_at_odd_window_edges() -> Result<()> {
+        use gpui::{GlassShape, Refraction, point};
+
+        let rect = |x, y, w, h| {
+            Bounds::new(
+                point(ScaledPixels(x), ScaledPixels(y)),
+                size(ScaledPixels(w), ScaledPixels(h)),
+            )
+        };
+        let viewport = size(DevicePixels(1283), DevicePixels(725));
+        let mask = ContentMask {
+            bounds: rect(0., 0., 1283., 725.),
+        };
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let quad = |bounds, color: gpui::Hsla| gpui::Quad {
+            bounds,
+            content_mask: mask,
+            background: color.into(),
+            ..Default::default()
+        };
+        let render = |renderer: &mut MetalRenderer, split, delta| {
+            let mut scene = Scene::default();
+            for x in (0..1283).step_by(17) {
+                scene.insert_primitive(quad(rect(x as f32 + delta, 0., 8., 725.), gpui::red()));
+            }
+            for bounds in [
+                rect(207.5 + delta, 301.5, 309., 291.),
+                rect(860., 455., 480., 282.),
+            ] {
+                scene.insert_primitive(Backdrop {
+                    shape_count: 1,
+                    content_mask: mask,
+                    opacity: 0.73,
+                    shapes: [GlassShape {
+                        bounds,
+                        corner_radii: gpui::Corners::all(ScaledPixels(31.)),
+                    }; 4],
+                    refraction: Refraction {
+                        displacement: -12.,
+                        rim_width: 20.,
+                        blur_radius: 7.,
+                        dispersion: 0.13,
+                    },
+                    ..Default::default()
+                });
+                if split {
+                    // Force an intervening batch without changing the background.
+                    scene.insert_primitive(quad(mask.bounds, gpui::transparent_black()));
+                }
+            }
+            if split {
+                // Include the viewport origin in the snapshot, outside both panels.
+                scene.insert_primitive(Backdrop {
+                    bounds: rect(0., 0., 4., 4.),
+                    content_mask: mask,
+                    refraction: Refraction {
+                        displacement: 0.,
+                        blur_radius: 0.,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            }
+            scene.finish();
+            renderer.render_scene_to_image(&scene, viewport)
+        };
+        for delta in [0., 9.] {
+            let reference = render(&mut renderer, true, delta)?;
+            let cropped = render(&mut renderer, false, delta)?;
+            let snapshot = renderer.backdrop_texture.as_ref().unwrap();
+            assert!(snapshot.width() < 1283 && snapshot.height() < 725);
+            assert!(
+                cropped == reference,
+                "moving striped background, offset {delta}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn refracts_the_current_frame_before_foreground_quads() -> Result<()> {
         use gpui::{Corners, Quad, Refraction, point};
 
@@ -2147,9 +2306,19 @@ mod tests {
             ..Default::default()
         };
         let mut renderer = MetalRenderer::new_headless(Default::default())?;
-        for stripe_x in [18., 28., 18.] {
+        for (stripe_x, skip_first) in [(18., false), (28., false), (18., true)] {
             let mut scene = Scene::default();
             scene.insert_primitive(quad(mask.bounds, gpui::black()));
+            // The first panel can be outside the viewport. Skipping its copy
+            // must not cull the next opaque quad in the still-open first pass.
+            if skip_first {
+                let offscreen = rect(85., 5., 20., 30.);
+                scene.insert_primitive(Backdrop {
+                    bounds: offscreen,
+                    content_mask: ContentMask { bounds: offscreen },
+                    ..panel
+                });
+            }
             scene.insert_primitive(quad(rect(stripe_x, 0., 6., 48.), gpui::red()));
             scene.insert_primitive(panel);
             // A second lens samples the first one's output at x=11.
@@ -2157,7 +2326,7 @@ mod tests {
                 bounds: rect(1., 8., 36., 16.),
                 ..panel
             });
-            // This would occlude the source stripe if the opaque prepass ran.
+            // Including this quad in the prepass would occlude the source stripe.
             scene.insert_primitive(quad(rect(18., 0., 6., 48.), gpui::white()));
             scene.finish();
             let image = renderer.render_scene_to_image(&scene, viewport)?;

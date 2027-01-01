@@ -133,6 +133,16 @@ impl Scene {
         self.paint_operations.len()
     }
 
+    /// Number of leading quads eligible for opaque occlusion testing in a
+    /// finished scene. A backdrop is an ordering barrier, so drawing any
+    /// subsequent quad in the first pass could leak it into the snapshot.
+    /// Renderers must still test the material of each quad in this prefix.
+    pub fn opaque_quad_prefix_len(&self) -> usize {
+        self.backdrops.first().map_or(self.quads.len(), |panel| {
+            self.quads.partition_point(|quad| quad.order < panel.order)
+        })
+    }
+
     pub fn push_layer(&mut self) {
         self.layer_stack.push(self.layers.len());
         self.layers.push_back(Layer {
@@ -622,11 +632,30 @@ struct BatchIterator<'a> {
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
 }
 
+/// The first queue supplies the next batch. Its run stops at the next
+/// queue's (order, kind) key, so there is no need to sort the other heads.
+fn first_two_batches(
+    heads: [(Option<DrawOrder>, PrimitiveKind); 10],
+) -> [Option<(DrawOrder, PrimitiveKind)>; 2] {
+    let mut first = None;
+    let mut second = None;
+    for (order, kind) in heads {
+        let Some(order) = order else { continue };
+        let head = (order, kind);
+        if first.is_none_or(|other| head < other) {
+            second = first.replace(head);
+        } else if second.is_none_or(|other| head < other) {
+            second = Some(head);
+        }
+    }
+    [first, second]
+}
+
 impl<'a> Iterator for BatchIterator<'a> {
     type Item = PrimitiveBatch;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut orders_and_kinds = [
+        let [first, second] = first_two_batches([
             (
                 self.shadows_iter.peek().map(|s| s.order),
                 PrimitiveKind::Shadow,
@@ -666,16 +695,9 @@ impl<'a> Iterator for BatchIterator<'a> {
                     .map(|native_view| native_view.order),
                 PrimitiveKind::NativeView,
             ),
-        ];
-        orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
-
-        let first = orders_and_kinds[0];
-        let second = orders_and_kinds[1];
-        let (batch_kind, max_order_and_kind) = if first.0.is_some() {
-            (first.1, (second.0.unwrap_or(u32::MAX), second.1))
-        } else {
-            return None;
-        };
+        ]);
+        let (_, batch_kind) = first?;
+        let max_order_and_kind = second.unwrap_or((DrawOrder::MAX, PrimitiveKind::NativeView));
 
         match batch_kind {
             PrimitiveKind::Shadow => {
@@ -1645,6 +1667,33 @@ mod tests {
     }
 
     #[test]
+    fn batch_selection_matches_sorted_heads_for_every_kind_and_tie() {
+        let kinds = [
+            PrimitiveKind::Shadow,
+            PrimitiveKind::Quad,
+            PrimitiveKind::Backdrop,
+            PrimitiveKind::Path,
+            PrimitiveKind::Underline,
+            PrimitiveKind::MonochromeSprite,
+            PrimitiveKind::SubpixelSprite,
+            PrimitiveKind::PolychromeSprite,
+            PrimitiveKind::Surface,
+            PrimitiveKind::NativeView,
+        ];
+        // Exhaust all combinations of empty, earlier and later queue heads.
+        for mut pattern in 0..3usize.pow(kinds.len() as u32) {
+            let heads = kinds.map(|kind| {
+                let order = [None, Some(1), Some(2)][pattern % 3];
+                pattern /= 3;
+                (order, kind)
+            });
+            let mut sorted = heads.map(|(order, kind)| order.map(|order| (order, kind)));
+            sorted.sort_by_key(|head| head.unwrap_or((DrawOrder::MAX, PrimitiveKind::NativeView)));
+            assert_eq!(first_two_batches(heads), [sorted[0], sorted[1]]);
+        }
+    }
+
+    #[test]
     fn backdrops_keep_nearby_content_on_the_right_side_of_each_sample() {
         let mut scene = Scene::default();
         // The neighboring geometry lies outside the output but inside the
@@ -1665,6 +1714,7 @@ mod tests {
                 "quads (1)"
             ]
         );
+        assert_eq!(scene.opaque_quad_prefix_len(), 1);
         assert_eq!(scene.backdrops[0].bounds, square(11.));
         assert_eq!(scene.backdrops[1].bounds, square(12.));
         assert!(scene.backdrops[0].order < scene.backdrops[1].order);
@@ -1673,6 +1723,13 @@ mod tests {
         scene.insert_primitive(quad(0.));
         assert_eq!(batch_labels(&mut scene), ["quads (1)"]);
         assert_eq!(scene.quads[0].order, 1);
+        assert_eq!(scene.opaque_quad_prefix_len(), scene.quads.len());
+
+        scene.clear();
+        scene.insert_primitive(backdrop(0.));
+        scene.insert_primitive(quad(0.));
+        scene.finish();
+        assert_eq!(scene.opaque_quad_prefix_len(), 0);
     }
 
     #[test]

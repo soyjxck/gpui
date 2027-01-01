@@ -358,12 +358,7 @@ impl D3D11Renderer {
         self.atlas.clone()
     }
 
-    fn pre_draw(
-        &self,
-        clear_color: &[f32; 4],
-        depth_scale: f32,
-        opaque_quad_prepass: bool,
-    ) -> Result<()> {
+    fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32, opaque_prefix: u32) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
         let device_context = &self
             .devices
@@ -386,7 +381,7 @@ impl D3D11Renderer {
                 subpixel_enhanced_contrast,
                 is_bgr: is_bgr as u32,
                 depth_scale,
-                opaque_quad_prepass: u32::from(opaque_quad_prepass),
+                opaque_prefix,
                 _pad: 0,
             }],
         )?;
@@ -542,16 +537,16 @@ impl D3D11Renderer {
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
-        // A backdrop must never sample a rectangle painted later in the frame.
-        // The same flag tells quad_vertex to keep opaque rectangles in paint order.
-        let opaque_quad_prepass = scene.backdrops.is_empty() && !scene.quads.is_empty();
+        // Only prepass quads before the first snapshot. Keep the depth scale
+        // and every subsequent quad ID relative to the full scene.
+        let opaque_prefix = scene.opaque_quad_prefix_len() as u32;
         self.pre_draw(
             &match background_appearance {
                 WindowBackgroundAppearance::Opaque => [1.0f32; 4],
                 _ => [0.0f32; 4],
             },
             depth_scale,
-            opaque_quad_prepass,
+            opaque_prefix,
         )?;
         self.upload_scene_buffers(scene)?;
 
@@ -561,14 +556,14 @@ impl D3D11Renderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
-        if opaque_quad_prepass {
+        if opaque_prefix > 0 {
             let _annotation = annotation.as_ref().map(|annotation| {
                 Annotation::new(
                     annotation,
-                    HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
+                    HSTRING::from(format!("opaque quads ({opaque_prefix})")),
                 )
             });
-            self.draw_opaque_quads(scene.quads.len())?;
+            self.draw_opaque_quads(opaque_prefix)?;
         }
 
         let mut quad_cursor: u32 = 0;
@@ -730,7 +725,7 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn draw_opaque_quads(&self, quad_count: usize) -> Result<()> {
+    fn draw_opaque_quads(&self, quad_count: u32) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         self.pipelines.opaque_quad_pipeline.draw(
             &devices.device_context,
@@ -739,7 +734,7 @@ impl D3D11Renderer {
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            quad_count as u32,
+            quad_count,
         )
     }
 
@@ -1001,7 +996,8 @@ impl D3D11Renderer {
             let filtered = if let Some((shaders, reduced)) = blur {
                 shaders.draw(context, pipeline, reduced, &region, scale);
                 // SAFETY: Restore the swap-chain viewport after drawing the reduced
-                // region. Glass frames have no prepass and always pass depth at 1.
+                // region. Only the prefix wrote depth. The lens draws above it
+                // at depth 1 without writing depth for subsequent batches.
                 unsafe { context.RSSetViewports(Some(slice::from_ref(&resources.viewport))) };
                 reduced
             } else {
@@ -1422,7 +1418,7 @@ struct GlobalParams {
     subpixel_enhanced_contrast: f32,
     is_bgr: u32,
     depth_scale: f32,
-    opaque_quad_prepass: u32,
+    opaque_prefix: u32,
     _pad: u32,
 }
 
@@ -1625,8 +1621,8 @@ impl OpaqueQuadPipeline {
         })
     }
 
-    /// Draws every quad, last first. The vertex shader drops all but opaque
-    /// rectangles.
+    /// Draws the first `quad_count` quads in reverse. The vertex shader drops
+    /// all but opaque rectangles.
     fn draw(
         &self,
         device_context: &ID3D11DeviceContext,

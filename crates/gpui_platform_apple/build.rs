@@ -60,6 +60,7 @@ mod apple_build {
             "QuadParams".into(),
             "Backdrop".into(),
             "BlurParams".into(),
+            "SnapshotParams".into(),
             "BackdropInputIndex".into(),
             "BorderStyle".into(),
             "SpriteInputIndex".into(),

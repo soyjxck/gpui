@@ -5,7 +5,7 @@ cbuffer GlobalParams: register(b0) {
     float subpixel_enhanced_contrast;
     uint is_bgr;
     float depth_scale;
-    uint opaque_quad_prepass;
+    uint opaque_prefix;
     uint global_pad;
 };
 
@@ -520,7 +520,7 @@ struct QuadFragmentInput {
     PreparedBackground background;
 };
 
-// Eligible for the early opaque pass when there are no backdrops.
+// Eligible for the early opaque pass before the first backdrop.
 bool is_opaque_rectangle(Quad quad) {
     return quad.background.tag == 0u
         && quad.background.solid.a >= 1.0
@@ -534,7 +534,7 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
     uint quad_id = batch_start_index + instance_id;
     Quad quad = quads[quad_id];
 
-    if (opaque_quad_prepass != 0u && is_opaque_rectangle(quad)) {
+    if (quad_id < opaque_prefix && is_opaque_rectangle(quad)) {
         QuadFragmentInput culled = (QuadFragmentInput)0;
         culled.position = CULLED_POSITION;
         return culled;
