@@ -1004,21 +1004,17 @@ impl PlatformWindow for WebWindow {
     }
 
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
+        let mut state = self.inner.state.borrow_mut();
         if let Some((width, height)) = self.inner.pending_physical_size.take() {
-            if self.inner.canvas.width() != width || self.inner.canvas.height() != height {
-                self.inner.canvas.set_width(width);
-                self.inner.canvas.set_height(height);
-            }
-
-            let mut state = self.inner.state.borrow_mut();
+            // wgpu configures the canvas dimensions for both WebGPU and WebGL.
+            // Setting them here as well resets the backing store twice.
             state.renderer.update_drawable_size(Size {
                 width: DevicePixels(width as i32),
                 height: DevicePixels(height as i32),
             });
-            drop(state);
         }
 
-        self.inner.state.borrow_mut().renderer.draw(scene);
+        state.renderer.draw(scene);
         gpui::DrawOutcome::Presented
     }
 

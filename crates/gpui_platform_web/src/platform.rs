@@ -236,7 +236,8 @@ async fn initialize_graphics(
     match preference {
         WebBackendPreference::Auto => {
             let webgpu_canvas = WebWindow::prepare_canvas(browser_window)?;
-            let webgpu_result = if wgpu::util::is_browser_webgpu_supported().await {
+            let webgpu_supported = wgpu::util::is_browser_webgpu_supported().await;
+            let webgpu_result = if webgpu_supported {
                 WgpuContext::new_web(&webgpu_canvas, WebBackendPreference::WebGpu).await
             } else {
                 Err(anyhow::anyhow!(
@@ -248,19 +249,24 @@ async fn initialize_graphics(
                     return Ok((webgpu_canvas, context, surface));
                 }
                 Err(webgpu_error) => {
-                    let canvas: &web_sys::Element = webgpu_canvas.as_ref();
-                    canvas.remove();
                     log::warn!(
                         "WebGPU initialization failed; falling back to WebGL2: {webgpu_error:#}"
                     );
 
-                    let webgl_canvas =
+                    // The adapter probe never touches the canvas. Only an actual
+                    // WebGPU initialization attempt can bind its context type.
+                    let webgl_canvas = if webgpu_supported {
+                        let canvas: &web_sys::Element = webgpu_canvas.as_ref();
+                        canvas.remove();
                         WebWindow::prepare_canvas(browser_window).map_err(|error| {
                             anyhow::anyhow!(
                                 "WebGPU initialization failed: {webgpu_error:#}. \
-                             Failed to prepare a replacement canvas for WebGL2: {error:#}"
+                                 Failed to prepare a replacement canvas for WebGL2: {error:#}"
                             )
-                        })?;
+                        })?
+                    } else {
+                        webgpu_canvas
+                    };
                     match WgpuContext::new_web(&webgl_canvas, WebBackendPreference::WebGl).await {
                         Ok(PreparedWebGraphics { context, surface }) => {
                             Ok((webgl_canvas, context, surface))

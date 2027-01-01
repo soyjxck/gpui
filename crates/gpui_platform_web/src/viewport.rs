@@ -113,10 +113,16 @@ impl WebViewport {
         // VisualViewport offsets and getBoundingClientRect share layout CSS
         // coordinates. Multiplying by the pinch scale here would incorrectly
         // expand the visible rectangle back to its unzoomed size.
-        let x = (left - canvas_bounds.left()).clamp(0., canvas_bounds.width());
-        let y = (top - canvas_bounds.top()).clamp(0., canvas_bounds.height());
-        let right = (left + width - canvas_bounds.left()).clamp(x, canvas_bounds.width());
-        let bottom = (top + height - canvas_bounds.top()).clamp(y, canvas_bounds.height());
+        // DOMRect getters cross the Wasm boundary. Reuse these values only
+        // within this snapshot so a moved canvas is picked up on the next draw.
+        let canvas_left = canvas_bounds.left();
+        let canvas_top = canvas_bounds.top();
+        let canvas_width = canvas_bounds.width();
+        let canvas_height = canvas_bounds.height();
+        let x = (left - canvas_left).clamp(0., canvas_width);
+        let y = (top - canvas_top).clamp(0., canvas_height);
+        let right = (left + width - canvas_left).clamp(x, canvas_width);
+        let bottom = (top + height - canvas_top).clamp(y, canvas_height);
         let visible_bounds = Bounds::new(
             point(px(x as f32), px(y as f32)),
             size(px((right - x) as f32), px((bottom - y) as f32)),
@@ -127,10 +133,10 @@ impl WebViewport {
             .each_ref()
             .map(|probe| probe.get_bounding_client_rect().height());
         let safe_area = Edges {
-            top: px((top - canvas_bounds.top()).max(0.) as f32),
+            top: px((top - canvas_top).max(0.) as f32),
             right: px((canvas_bounds.right() - layout_width + right).max(0.) as f32),
             bottom: px((canvas_bounds.bottom() - layout_height + bottom).max(0.) as f32),
-            left: px((left - canvas_bounds.left()).max(0.) as f32),
+            left: px((left - canvas_left).max(0.) as f32),
         };
         let insets = WindowInsets {
             safe_area,
