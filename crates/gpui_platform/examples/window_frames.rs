@@ -22,10 +22,15 @@ impl Render for Probe {
         if self.frame == 0 {
             let gpu = window.gpu_specs().expect("no adapter");
             println!("{gpu:?} scale={}", window.scale_factor());
-            if gpu.is_software_emulated
-                || std::env::var("EXPECT_API")
-                    .is_ok_and(|expected| !gpu.driver_name.starts_with(&format!("{expected}:")))
-            {
+            let expected = std::env::var("EXPECT_API").ok();
+            let matches = match expected.as_deref() {
+                Some("warp") => gpu.is_software_emulated && gpu.driver_name.starts_with("d3d11:"),
+                Some(api) => {
+                    !gpu.is_software_emulated && gpu.driver_name.starts_with(&format!("{api}:"))
+                }
+                None => !gpu.is_software_emulated,
+            };
+            if !matches {
                 eprintln!("Unexpected renderer: {gpu:?}");
                 std::process::exit(2);
             }

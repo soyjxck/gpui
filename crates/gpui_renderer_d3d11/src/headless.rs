@@ -4,9 +4,9 @@ use anyhow::{Context, Result};
 use gpui::{DevicePixels, PlatformAtlas, Scene, Size};
 use windows::Win32::Graphics::Direct3D11::D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
 
-use crate::FontRenderingParams;
 use crate::directx_devices::DirectXDevices;
 use crate::directx_renderer::D3D11Renderer;
+use crate::{D3D11Adapter, FontRenderingParams};
 
 /// Headless frames start from opaque black, like the Metal and wgpu headless renderers.
 const CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
@@ -23,7 +23,8 @@ impl D3D11HeadlessRenderer {
     /// Creates a renderer on the first adapter that supports GPUI's feature level.
     /// Machines without a GPU get the WARP software adapter.
     pub fn new() -> Result<Self> {
-        let devices = DirectXDevices::new().context("Creating DirectX devices")?;
+        let devices = DirectXDevices::new(D3D11Adapter::PreferHardware)
+            .context("Creating DirectX devices")?;
         let renderer = D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())
             .context("Creating headless DirectX renderer")?;
         Ok(Self {
@@ -344,8 +345,40 @@ mod tests {
     }
 
     #[test]
+    fn forced_warp_survives_session_recovery() -> Result<()> {
+        use crate::D3D11Session;
+
+        let session = D3D11Session::with_adapter(false, D3D11Adapter::Warp)?;
+        let mut renderer =
+            D3D11Renderer::new_offscreen(&session.devices, headless_font_rendering_params())?;
+        let before = renderer.gpu_specs()?;
+        assert!(before.is_software_emulated, "{before:?}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut monitor = session.device_monitor(move |replacement| {
+            tx.send(replacement.clone()).unwrap();
+        });
+        // Use the same invalidation path as a failed swap chain resize.
+        session
+            .invalidate_devices
+            .store(true, std::sync::atomic::Ordering::Release);
+        monitor()?;
+        let replacement = rx.try_recv()?;
+        assert!(session.same_session(&replacement));
+        assert_ne!(session.devices.device, replacement.devices.device);
+        replacement.recover_renderer(&mut renderer)?;
+        renderer.mark_drawable();
+        let after = renderer.gpu_specs()?;
+        assert!(after.is_software_emulated, "{after:?}");
+        assert_eq!(before.device_name, after.device_name);
+        renderer.render(&Scene::default(), [1., 0., 0., 1.])?;
+        let image = renderer.read_render_target(gpui::WindowBackgroundAppearance::Opaque)?;
+        assert_eq!(image.pixels()[0], [0, 0, 255, 255]);
+        Ok(())
+    }
+
+    #[test]
     fn renderer_restores_rasterizer_after_another_renderer_drops() -> Result<()> {
-        let devices = DirectXDevices::new()?;
+        let devices = DirectXDevices::new(D3D11Adapter::PreferHardware)?;
         let mut renderer =
             D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())?;
         let mut other = D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())?;
@@ -371,7 +404,7 @@ mod tests {
     fn dropping_a_renderer_destroys_its_target_view_without_another_frame() -> Result<()> {
         const MARKER: GUID = GUID::from_u128(0x6d0f4b0e_39d5_4a53_9d0c_0b7f0f6a3920);
 
-        let devices = DirectXDevices::new()?;
+        let devices = DirectXDevices::new(D3D11Adapter::PreferHardware)?;
         let mut renderer =
             D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())?;
         renderer.render(&Scene::default(), CLEAR_COLOR)?;

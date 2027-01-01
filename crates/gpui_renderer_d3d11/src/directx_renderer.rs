@@ -1261,6 +1261,7 @@ impl D3D11Renderer {
     /// Returns the specifications of the GPU used by this renderer.
     pub fn gpu_specs(&self) -> Result<GpuSpecs> {
         let devices = self.devices.as_ref().context("devices missing")?;
+        // SAFETY: These devices retain the adapter used for D3D11CreateDevice.
         let desc = unsafe { devices.adapter.GetDesc1() }?;
         let is_software_emulated = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
         let device_name = String::from_utf16_lossy(&desc.Description)
@@ -1270,6 +1271,7 @@ impl D3D11Renderer {
             0x10DE => "NVIDIA Corporation".to_string(),
             0x1002 => "AMD Corporation".to_string(),
             0x8086 => "Intel Corporation".to_string(),
+            0x1414 => "Microsoft".to_string(),
             id => format!("Unknown Vendor (ID: {:#X})", id),
         };
         let driver_version = unsafe { devices.adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }

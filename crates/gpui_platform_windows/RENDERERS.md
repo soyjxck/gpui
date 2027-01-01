@@ -1,8 +1,31 @@
 # Windows window renderers
 
 Use `gpui_platform::application()` as usual. Keep `gpui` and `gpui_platform` on
-the same revision of this fork. For example, with GPUI checked out next to
-your application, enable the feature on the platform dependency.
+the same revision of this fork. Set `GPUI_WINDOWS_RENDERER` before launch.
+
+## Direct3D 11 and software rendering
+
+With the default Windows features, an unset value or `d3d11` tries hardware
+adapters in DXGI order. If none can create a compatible D3D11 device, GPUI
+uses Windows Advanced Rasterization Platform (WARP) on the CPU. To force
+software rendering even when hardware is available, run this in PowerShell.
+
+```powershell
+$env:GPUI_WINDOWS_RENDERER = 'warp'
+cargo run --release
+Remove-Item Env:GPUI_WINDOWS_RENDERER
+```
+
+`warp` works with or without `windows-wgpu`, including transparent windows.
+It bypasses hardware selection and keeps using WARP after device loss.
+If WARP itself cannot initialize, device creation returns an error.
+The setting applies to windows. Offscreen D3D11 rendering still tries
+hardware first.
+
+## Vulkan and Direct3D 12
+
+With GPUI checked out next to your application, enable the feature on the
+platform dependency.
 
 ```toml
 [dependencies]
@@ -17,8 +40,8 @@ $env:GPUI_WINDOWS_RENDERER = 'vulkan' # or 'dx12' or 'd3d11'
 cargo run --release
 ```
 
-Without the feature, or with an unset or unknown value, GPUI uses D3D11.
-Selection is a preference. The hardware paths use a single wgpu backend,
+Vulkan and DX12 require the feature. Without it, those requests use D3D11.
+Unknown values also use D3D11. The wgpu paths use a single backend,
 DirectWrite settings and dual-source blending. The first opaque window creates
 the device. Later opaque windows share it. If creating the native renderer
 fails, GPUI retries with D3D11 on a fresh HWND. Check your `log` output for
@@ -32,9 +55,10 @@ if let Some(gpu) = window.gpu_specs() {
 }
 ```
 
-The driver name starts with `vulkan:`, `dx12:` or `d3d11:`. The remaining
-driver fields depend on the driver. A test requesting Vulkan should require
-the Vulkan prefix and reject `is_software_emulated`.
+The driver name starts with `vulkan:`, `dx12:` or `d3d11:`. Both hardware
+D3D11 and WARP report `d3d11:`. For WARP require `is_software_emulated == true`.
+The device name typically reads `Microsoft Basic Render Driver`. For hardware
+tests require the requested prefix and reject `is_software_emulated`.
 
 Use an opaque window for Vulkan and DX12. In-scene liquid glass works on
 opaque windows. For desktop transparency, blur or Mica, set `window_background`
@@ -60,6 +84,23 @@ python script/windows-frames.py --frames 60 --verify d3d11 vulkan dx12
 python script/windows-frames.py --frames 60 --transparent --verify vulkan dx12
 python script/windows-frames.py --repeat 3 --gpu d3d11 vulkan dx12
 ```
+
+Check software rendering separately. The probe requires software D3D11
+for `warp` and rejects software adapters for all hardware runs.
+
+```powershell
+python script/windows-frames.py --frames 60 --verify warp
+python script/windows-frames.py --frames 60 --transparent --verify warp
+$env:GPUI_WINDOWS_RENDERER = 'warp'
+cargo test -p gpui_platform_windows --lib warp_window -- --ignored
+cargo test -p gpui_platform_windows --features windows-wgpu,test-support --lib warp_window -- --ignored
+Remove-Item Env:GPUI_WINDOWS_RENDERER
+cargo test -p gpui_renderer_d3d11 --lib warp
+```
+
+The D3D11 tests simulate empty and software-only adapter lists, verify the
+device against the real WARP adapter and invalidate a session to exercise
+recovery without resetting the system display driver.
 
 The feature check should print nothing. Keep the probe visible and in focus.
 Verification uses `PrintWindow` to check row colors and text before and

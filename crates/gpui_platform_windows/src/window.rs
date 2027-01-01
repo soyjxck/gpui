@@ -5360,6 +5360,27 @@ mod tests {
         inspect_window_on(platform, window_bounds, titlebar, inspect)
     }
 
+    #[cfg(feature = "d3d11")]
+    #[test]
+    #[ignore = "requires a Windows desktop and GPUI_WINDOWS_RENDERER=warp"]
+    fn warp_window_uses_software_d3d11() -> anyhow::Result<()> {
+        anyhow::ensure!(std::env::var("GPUI_WINDOWS_RENDERER")? == "warp");
+        inspect_window_on(
+            std::rc::Rc::new(crate::WindowsPlatform::new(false)?),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let specs = cx
+                    .update(|window, _| window.gpu_specs())?
+                    .context("missing adapter")?;
+                anyhow::ensure!(specs.driver_name.starts_with("d3d11:"), "{specs:?}");
+                anyhow::ensure!(specs.is_software_emulated, "{specs:?}");
+                anyhow::ensure!(!specs.device_name.is_empty());
+                Ok(())
+            },
+        )?
+    }
+
     #[cfg(all(feature = "windows-wgpu", feature = "test-support"))]
     #[test]
     #[ignore = "requires a Windows desktop and GPUI_WINDOWS_RENDERER=vulkan or dx12"]

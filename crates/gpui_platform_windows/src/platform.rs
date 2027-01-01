@@ -55,6 +55,8 @@ use crate::vsync_worker::VsyncWorker;
 use crate::window::{Activation, WindowRegistry, WindowResources, WindowsWindowInner};
 use crate::wrapper::SafeHwnd;
 use gpui::*;
+#[cfg(feature = "d3d11")]
+use gpui_renderer_d3d11::D3D11Adapter;
 
 pub struct WindowsPlatform {
     inner: Rc<WindowsPlatformInner>,
@@ -74,6 +76,8 @@ pub struct WindowsPlatform {
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
     disable_direct_composition: bool,
+    #[cfg(feature = "d3d11")]
+    d3d11_adapter: D3D11Adapter,
     #[cfg(feature = "windows-wgpu")]
     native: Option<crate::graphics::native::NativeSession>,
     has_package_identity: bool,
@@ -286,6 +290,11 @@ impl WindowsPlatform {
 
         let disable_direct_composition = std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION")
             .is_ok_and(|value| value == "true" || value == "1");
+        #[cfg(feature = "d3d11")]
+        let d3d11_adapter = match std::env::var("GPUI_WINDOWS_RENDERER").as_deref() {
+            Ok("warp") => D3D11Adapter::Warp,
+            _ => D3D11Adapter::PreferHardware,
+        };
         let foreground_executor = inner.foreground.executor().clone();
         let system_notifications =
             SystemNotificationState::new(foreground_executor.background_executor());
@@ -303,8 +312,13 @@ impl WindowsPlatform {
             suspend_resume_notification: RefCell::new(None),
             power_saving_notification: RefCell::new(None),
             disable_direct_composition,
+            #[cfg(feature = "d3d11")]
+            d3d11_adapter,
             #[cfg(feature = "windows-wgpu")]
-            native: crate::graphics::native::NativeSession::requested(),
+            native: match d3d11_adapter {
+                D3D11Adapter::Warp => None,
+                D3D11Adapter::PreferHardware => crate::graphics::native::NativeSession::requested(),
+            },
             has_package_identity: has_package_identity(),
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(system_notifications),
@@ -418,6 +432,10 @@ impl WindowsPlatform {
     }
 
     fn attach_d3d11(&self) -> Result<()> {
+        #[cfg(feature = "d3d11")]
+        let graphics =
+            GraphicsSession::with_adapter(self.disable_direct_composition, self.d3d11_adapter)?;
+        #[cfg(not(feature = "d3d11"))]
         let graphics = GraphicsSession::new(self.disable_direct_composition)?;
         let platform_window: SafeHwnd = self.handle.into();
         let validation_number = WPARAM(self.inner.validation_number);

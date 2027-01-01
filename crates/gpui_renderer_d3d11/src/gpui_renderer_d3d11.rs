@@ -30,10 +30,20 @@ pub struct FontRenderingParams {
     pub is_bgr: bool,
 }
 
+/// Adapter selection for a D3D11 session, including replacement devices.
+#[derive(Clone, Copy)]
+pub enum D3D11Adapter {
+    /// Try hardware adapters in DXGI order, then fall back to WARP.
+    PreferHardware,
+    /// Only use the Windows software rasterizer.
+    Warp,
+}
+
 /// Shared D3D11 devices for windows in one graphics session.
 #[derive(Clone)]
 pub struct D3D11Session {
     devices: DirectXDevices,
+    preference: D3D11Adapter,
     disable_direct_composition: bool,
     invalidate_devices: Arc<AtomicBool>,
 }
@@ -41,8 +51,17 @@ pub struct D3D11Session {
 impl D3D11Session {
     /// Creates the device set shared by the windows of a platform instance.
     pub fn new(disable_direct_composition: bool) -> Result<Self> {
+        Self::with_adapter(disable_direct_composition, D3D11Adapter::PreferHardware)
+    }
+
+    /// Creates shared devices with the requested adapter policy.
+    pub fn with_adapter(
+        disable_direct_composition: bool,
+        preference: D3D11Adapter,
+    ) -> Result<Self> {
         Ok(Self {
-            devices: DirectXDevices::new().context("Creating DirectX devices")?,
+            devices: DirectXDevices::new(preference).context("Creating DirectX devices")?,
+            preference,
             disable_direct_composition,
             invalidate_devices: Arc::new(AtomicBool::new(false)),
         })
@@ -87,6 +106,7 @@ impl D3D11Session {
     ) -> impl FnMut() -> Result<()> + Send + 'static {
         let mut graphics = self.clone();
         move || {
+            // SAFETY: The monitor holds the device alive for the query.
             let device_lost = unsafe { graphics.devices.device.GetDeviceRemovedReason() };
             if let Err(error) = device_lost {
                 log::error!("DirectX device lost detected: {error:?}");
@@ -97,7 +117,7 @@ impl D3D11Session {
             // Recreating the device too soon after loss can leave windows blank.
             std::thread::sleep(Duration::from_millis(350));
             graphics.devices = try_to_recover_from_device_lost(|| {
-                DirectXDevices::new()
+                DirectXDevices::new(graphics.preference)
                     .context("Failed to recreate new DirectX devices after device lost")
             })?;
             log::info!("DirectX devices successfully recreated.");
