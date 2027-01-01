@@ -87,7 +87,7 @@ impl Render for Probe {
             };
             div().absolute().top(px(y as f32 - (index % 6 * 3) as f32))
                 .left_4().w_full().rounded_md()
-                .bg(rgb(if row % 2 == 0 { 0x234178 } else { 0x172949 }))
+                .bg(rgb(if row.is_multiple_of(2) { 0x234178 } else { 0x172949 }))
                 .child(label)
         });
         div()
