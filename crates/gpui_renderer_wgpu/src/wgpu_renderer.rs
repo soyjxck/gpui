@@ -185,6 +185,32 @@ struct InstanceBinding {
     first_instance: u32,
 }
 
+/// WebGPU forwards every state command to JavaScript. Track state for just
+/// one pass so a new target, including a glass snapshot, always starts fresh.
+struct DrawPass<'encoder, 'frame> {
+    raw: wgpu::RenderPass<'encoder>,
+    pipeline: Option<&'frame wgpu::RenderPipeline>,
+    instances: Option<&'frame wgpu::BindGroup>,
+    // None is the default full depth range used by the quad shaders.
+    fixed_depth: Option<u32>,
+}
+
+impl<'frame> DrawPass<'_, 'frame> {
+    fn bind(&mut self, pipeline: &'frame wgpu::RenderPipeline, instances: &'frame wgpu::BindGroup) {
+        if self.pipeline != Some(pipeline) {
+            self.raw.set_pipeline(pipeline);
+            self.pipeline = Some(pipeline);
+        }
+        // Bind groups remain set across pipeline changes. Compare actual
+        // handles because paths use another layout and an upload can grow
+        // the backing allocation between two batches with the same layout.
+        if self.instances != Some(instances) {
+            self.raw.set_bind_group(1, instances, &[]);
+            self.instances = Some(instances);
+        }
+    }
+}
+
 struct PathTileBinding {
     tiles: InstanceBinding,
     paint_base: u32,
@@ -1524,29 +1550,42 @@ impl WgpuRendererCore {
                     quad_cursor += range.len() as u32;
                     continue;
                 }
-                // Quad shaders assign each quad its own depth.
-                // In every other batch type, the depth is fixed to the position of the quad cursor.
-                let (minimum_depth, maximum_depth) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                    (0.0, 1.0)
-                } else {
-                    let depth = quad_depth(quad_cursor, depth_scale);
-                    (depth, depth)
+                // Non-quad draws share a fixed depth until the next quad.
+                // A backdrop ends this pass before drawing anything else.
+                let fixed_depth = match &batch {
+                    PrimitiveBatch::Quads(_) => None,
+                    PrimitiveBatch::Backdrops(_)
+                    | PrimitiveBatch::Surfaces(_)
+                    | PrimitiveBatch::NativeViews(_) => pass.fixed_depth,
+                    PrimitiveBatch::Shadows(_)
+                    | PrimitiveBatch::Paths(_)
+                    | PrimitiveBatch::Underlines(_)
+                    | PrimitiveBatch::MonochromeSprites { .. }
+                    | PrimitiveBatch::SubpixelSprites { .. }
+                    | PrimitiveBatch::PolychromeSprites { .. } => Some(quad_cursor),
                 };
-                pass.set_viewport(
-                    0.0,
-                    0.0,
-                    viewport_width,
-                    viewport_height,
-                    minimum_depth,
-                    maximum_depth,
-                );
+                if pass.fixed_depth != fixed_depth {
+                    let (minimum, maximum) = fixed_depth.map_or((0., 1.), |cursor| {
+                        let depth = quad_depth(cursor, depth_scale);
+                        (depth, depth)
+                    });
+                    pass.raw.set_viewport(
+                        0.,
+                        0.,
+                        viewport_width,
+                        viewport_height,
+                        minimum,
+                        maximum,
+                    );
+                    pass.fixed_depth = fixed_depth;
+                }
 
                 match batch {
                     PrimitiveBatch::Backdrops(range) => {
                         let instances = backdrops.as_ref().context("missing backdrop instances")?;
                         for index in range {
                             if let Some(queries) = queries.as_deref_mut() {
-                                queries.pass_ending(&mut pass);
+                                queries.pass_ending(&mut pass.raw);
                             }
                             drop(pass);
                             let glass = &scene.backdrops[index];
@@ -1590,8 +1629,8 @@ impl WgpuRendererCore {
                                 );
                                 // Restrict the filter to valid snapshot pixels, with the
                                 // sampling halo and the same normalized UVs as the main pass.
-                                reduced.clip_to_sample_bounds(&mut blur, bounds, size);
-                                blur.set_bind_group(2, &source.bind_group, &[]);
+                                reduced.clip_to_sample_bounds(&mut blur.raw, bounds, size);
+                                blur.raw.set_bind_group(2, &source.bind_group, &[]);
                                 self.draw_instances(
                                     instances,
                                     resources.pipeline(Pipeline::BackdropBlur),
@@ -1599,7 +1638,7 @@ impl WgpuRendererCore {
                                     &mut blur,
                                 );
                                 if let Some(queries) = queries.as_deref_mut() {
-                                    queries.pass_ending(&mut blur);
+                                    queries.pass_ending(&mut blur.raw);
                                 }
                                 reduced
                             } else {
@@ -1614,7 +1653,7 @@ impl WgpuRendererCore {
                                 load,
                                 &mut queries,
                             );
-                            pass.set_bind_group(2, &source.bind_group, &[]);
+                            pass.raw.set_bind_group(2, &source.bind_group, &[]);
                             if last {
                                 self.draw_instances(
                                     instances,
@@ -1623,7 +1662,7 @@ impl WgpuRendererCore {
                                     &mut pass,
                                 );
                             }
-                            pass.set_bind_group(3, &blurred.bind_group, &[]);
+                            pass.raw.set_bind_group(3, &blurred.bind_group, &[]);
                             self.draw_instances(
                                 instances,
                                 resources.pipeline(Pipeline::Backdrops),
@@ -1701,7 +1740,7 @@ impl WgpuRendererCore {
                 }
             }
             if let Some(queries) = queries {
-                queries.pass_ending(&mut pass);
+                queries.pass_ending(&mut pass.raw);
             }
         }
 
@@ -1711,14 +1750,14 @@ impl WgpuRendererCore {
         Ok(())
     }
 
-    fn begin_main_pass<'encoder>(
+    fn begin_main_pass<'encoder, 'frame>(
         &self,
         encoder: &'encoder mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         depth_view: Option<&wgpu::TextureView>,
         load: wgpu::LoadOp<wgpu::Color>,
         queries: &mut Option<&mut (dyn FrameQueries + 'static)>,
-    ) -> wgpu::RenderPass<'encoder> {
+    ) -> DrawPass<'encoder, 'frame> {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(if depth_view.is_some() {
                 "main_pass"
@@ -1754,7 +1793,12 @@ impl WgpuRendererCore {
         }
         pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
 
-        pass
+        DrawPass {
+            raw: pass,
+            pipeline: None,
+            instances: None,
+            fixed_depth: None,
+        }
     }
 
     fn ensure_backdrop_textures(&mut self, frame_size: wgpu::Extent3d, panels: &[gpui::Backdrop]) {
@@ -1962,31 +2006,30 @@ impl WgpuRendererCore {
         }
     }
 
-    fn draw_instances(
+    fn draw_instances<'frame>(
         &self,
-        instances: &InstanceBinding,
-        pipeline: &wgpu::RenderPipeline,
+        instances: &'frame InstanceBinding,
+        pipeline: &'frame wgpu::RenderPipeline,
         range: Range<u32>,
-        pass: &mut wgpu::RenderPass<'_>,
+        pass: &mut DrawPass<'_, 'frame>,
     ) {
         if range.is_empty() {
             return;
         }
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(1, &instances.bind_group, &[]);
-        pass.draw(
+        pass.bind(pipeline, &instances.bind_group);
+        pass.raw.draw(
             0..4,
             instances.first_instance + range.start..instances.first_instance + range.end,
         );
     }
 
-    fn draw_sprites(
+    fn draw_sprites<'frame>(
         &self,
-        sprite_instances: &InstanceBinding,
+        sprite_instances: &'frame InstanceBinding,
         texture_id: AtlasTextureId,
-        pipeline: &wgpu::RenderPipeline,
+        pipeline: &'frame wgpu::RenderPipeline,
         range: Range<u32>,
-        pass: &mut wgpu::RenderPass<'_>,
+        pass: &mut DrawPass<'_, 'frame>,
     ) -> Result<()> {
         if range.is_empty() {
             return Ok(());
@@ -1997,10 +2040,9 @@ impl WgpuRendererCore {
         let Some(texture) = resources.atlas_texture_bind_groups.get(&texture_id) else {
             return Ok(());
         };
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(1, &sprite_instances.bind_group, &[]);
-        pass.set_bind_group(2, &texture.bind_group, &[]);
-        pass.draw(
+        pass.bind(pipeline, &sprite_instances.bind_group);
+        pass.raw.set_bind_group(2, &texture.bind_group, &[]);
+        pass.raw.draw(
             0..4,
             sprite_instances.first_instance + range.start
                 ..sprite_instances.first_instance + range.end,
@@ -3186,6 +3228,56 @@ mod tests {
             );
             assert_eq!(grown.quads.first_instance, 0);
             core.resources.queue.submit(std::iter::empty());
+        }
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn mixed_batches_track_instance_buffer_growth_and_quad_depth() -> anyhow::Result<()> {
+        let (context, format) = WgpuContext::new_headless()?;
+        for use_texture in [context.uses_texture_instance_data(), true] {
+            let mut renderer = WgpuHeadlessRenderer::from_context(
+                context.clone(),
+                format,
+                wgpu::CompositeAlphaMode::Opaque,
+                use_texture,
+            );
+            let mut scene = Scene::default();
+            scene.insert_primitive(solid_quad(0., 0., 32., 32., gpui::red()));
+            let stripe = solid_quad(0., 0., 32., 16., gpui::blue());
+            scene.insert_primitive(Underline {
+                order: 0,
+                bounds: stripe.bounds,
+                content_mask: stripe.content_mask,
+                color: gpui::blue(),
+                thickness: ScaledPixels(16.),
+                wave_thickness: ScaledPixels(16.),
+                wavy: false.into(),
+            });
+            scene.insert_primitive(solid_quad(16., 0., 16., 32., gpui::black()));
+            scene.finish();
+
+            // The underline shares the quad layout, but only the first frame
+            // has to move it to a fresh allocation after uploading the quads.
+            renderer.core.instance_data_capacity =
+                std::mem::size_of_val(scene.quads.as_slice()) as u64;
+            let initial = renderer
+                .core
+                .resources
+                .instance_bind_groups
+                .instances
+                .clone();
+            for _ in 0..2 {
+                let image = renderer.render_scene_to_image(&scene, device_size(32, 32))?;
+                assert_ne!(
+                    initial,
+                    renderer.core.resources.instance_bind_groups.instances
+                );
+                assert_pixel(&image, 8, 8, BLUE);
+                assert_pixel(&image, 8, 24, RED);
+                assert_pixel(&image, 24, 8, BLACK);
+            }
         }
         Ok(())
     }
