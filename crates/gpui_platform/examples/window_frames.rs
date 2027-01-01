@@ -8,6 +8,8 @@ struct Probe {
     frame: usize,
     count: usize,
     samples: Vec<u128>,
+    verify: bool,
+    transparent: bool,
 }
 
 impl Render for Probe {
@@ -35,8 +37,11 @@ impl Render for Probe {
             );
         }
         if phase < 3 {
-            if index == 25 && std::env::var_os("VERIFY_PIXELS").is_some() {
+            if self.verify && index == 25 {
                 println!("capture {name}");
+            }
+            if self.verify && phase == 2 && index == 65 {
+                println!("capture changed");
             }
             if index >= 30 {
                 self.samples
@@ -72,30 +77,73 @@ impl Render for Probe {
             .detach();
         }
         let rows = if phase == 0 { 14 } else { 48 };
-        div().relative().size_full().overflow_hidden().bg(rgb(0x132035)).text_color(rgb(0xe0e8ff))
-            .children((0..rows).map(|i| {
-                let y = if phase == 0 { i * 40 } else { i * 18 };
-                let row = i + index / 6;
-                div().absolute().top(px(y as f32 - (index % 6 * 3) as f32))
-                    .left_4().w_full().rounded_md()
-                    .bg(rgb(if row % 2 == 0 { 0x234178 } else { 0x172949 }))
-                    .child(if phase == 0 { format!("Track {row}    •    Now playing") }
-                        else { format!("{row:05}  The quick brown fox jumps over the lazy dog. 0123456789   |   Café   東京   Sample text for scrolling.") })
-            }))
-            .when(phase == 2, |el| el.child(div().absolute().left_8().top_32().w(px(700.)).h(px(260.))
-                .rounded_xl().liquid_glass(gpui::LiquidGlass::default())))
+        let content = (0..rows).map(|i| {
+            let y = if phase == 0 { i * 40 } else { i * 18 };
+            let row = i + index / 6;
+            let label = if phase == 0 {
+                format!("Track {row}    •    Now playing")
+            } else {
+                format!("{row:05}  The quick brown fox jumps over the lazy dog. 0123456789   |   Café   東京   Sample text for scrolling.")
+            };
+            div().absolute().top(px(y as f32 - (index % 6 * 3) as f32))
+                .left_4().w_full().rounded_md()
+                .bg(rgb(if row % 2 == 0 { 0x234178 } else { 0x172949 }))
+                .child(label)
+        });
+        div()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .when(!self.transparent, |el| el.bg(rgb(0x132035)))
+            .text_color(rgb(0xe0e8ff))
+            .children(content)
+            // A stripe behind the glass changes color while the panel stays fixed.
+            // Only its refracted image can reach the otherwise black left rim.
+            .when(self.verify && phase == 2, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left(px(20.))
+                        .top(px(180.))
+                        .w(px(44.))
+                        .h(px(80.))
+                        .bg(rgb(0x000000)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(36.))
+                        .top(px(180.))
+                        .w(px(12.))
+                        .h(px(80.))
+                        .bg(rgb(if index < 48 { 0xff0000 } else { 0x00ff00 })),
+                )
+            })
+            .when(phase == 2, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left(px(32.))
+                        .top(px(128.))
+                        .w(px(700.))
+                        .h(px(260.))
+                        .rounded_xl()
+                        .liquid_glass(gpui::LiquidGlass::default()),
+                )
+            })
     }
 }
 
 fn main() {
     let start = Instant::now();
     let count = std::env::var("FRAMES").map_or(300, |v| v.parse::<usize>().unwrap());
+    let transparent = std::env::var_os("PROBE_TRANSPARENT").is_some();
     assert!(count > 0);
     gpui_platform::application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(960.), px(640.)), cx);
         cx.open_window(
             WindowOptions {
-                window_background: if std::env::var_os("PROBE_TRANSPARENT").is_some() {
+                window_background: if transparent {
                     gpui::WindowBackgroundAppearance::Transparent
                 } else {
                     gpui::WindowBackgroundAppearance::Opaque
@@ -110,6 +158,8 @@ fn main() {
                     frame: 0,
                     count,
                     samples: Vec::with_capacity(count),
+                    verify: std::env::var_os("VERIFY_PIXELS").is_some(),
+                    transparent,
                 })
             },
         )
