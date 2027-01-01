@@ -325,6 +325,12 @@ impl WindowsPlatform {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "windows-wgpu")]
+    pub(crate) fn fail_native_surface(&mut self) {
+        self.native.as_mut().unwrap().fail_surface = true;
+    }
+
+    #[cfg(test)]
     pub(crate) fn window_for_test(&self, hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
         self.inner.windows.get(hwnd)
     }
@@ -396,6 +402,22 @@ impl WindowsPlatform {
     }
 
     fn attach_gpu(&self) -> Result<()> {
+        #[cfg(feature = "windows-wgpu")]
+        if let Some(session) = &self.native {
+            // A native window creates its device against its first real surface.
+            // Its draw path observes device loss. Start the D3D11 monitor only
+            // when a window needs a D3D11 device.
+            self.inner
+                .state
+                .graphics
+                .replace(Some(WindowGraphics::Native(session.clone())));
+            self.begin_vsync_thread(|| Ok(()));
+            return Ok(());
+        }
+        self.attach_d3d11()
+    }
+
+    fn attach_d3d11(&self) -> Result<()> {
         let graphics = GraphicsSession::new(self.disable_direct_composition)?;
         let platform_window: SafeHwnd = self.handle.into();
         let validation_number = WPARAM(self.inner.validation_number);
@@ -429,6 +451,10 @@ impl WindowsPlatform {
     fn detach_gpu(&self) {
         self.inner.replace_vsync(None);
         self.inner.state.graphics.borrow_mut().take();
+        #[cfg(feature = "windows-wgpu")]
+        if let Some(session) = &self.native {
+            session.detach();
+        }
     }
 
     fn begin_vsync_thread(&self, device_monitor: impl FnMut() -> Result<()> + Send + 'static) {
@@ -782,16 +808,32 @@ impl Platform for WindowsPlatform {
             .as_ref()
             .context("windowed platform has no window resources")?;
         #[cfg(feature = "windows-wgpu")]
-        if let (Some(session), WindowGraphics::D3D11(_)) = (&self.native, &graphics) {
+        if let (Some(session), WindowGraphics::Native(_) | WindowGraphics::D3D11(_)) =
+            (&self.native, &graphics)
+        {
             if _background == WindowBackgroundAppearance::Opaque {
                 match resources.open(handle, &options, WindowGraphics::Native(session.clone())) {
                     Ok(window) => return Ok(window),
-                    Err(error) => log::warn!(
-                        "Win32 wgpu initialization failed: {error:#}; retrying with D3D11"
-                    ),
+                    Err(error) if error.is::<crate::graphics::native::SurfaceInitialization>() => {
+                        log::warn!(
+                            "Win32 wgpu initialization failed: {error:#}; retrying with D3D11"
+                        )
+                    }
+                    Err(error) => return Err(error),
                 }
             } else {
                 log::info!("Using D3D11 for {_background:?} composition");
+            }
+            if let WindowGraphics::Native(_) = graphics {
+                self.attach_d3d11()?;
+                let fallback = self
+                    .inner
+                    .state
+                    .graphics
+                    .borrow()
+                    .clone()
+                    .context("missing D3D11 session")?;
+                return resources.open(handle, &options, fallback);
             }
         }
         resources.open(handle, &options, graphics)

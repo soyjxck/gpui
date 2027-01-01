@@ -68,7 +68,8 @@ impl WindowGraphics {
             Self::D3D11(ref session) => match *session {},
             #[cfg(feature = "windows-wgpu")]
             Self::Native(ref session) => Ok(GraphicsRenderer::Native(Box::new(
-                native::NativeWindow::new(session, _hwnd)?,
+                native::NativeWindow::new(session, _hwnd)
+                    .map_err(|e| e.context(native::SurfaceInitialization))?,
             ))),
             #[cfg(test)]
             Self::Unrendered => Ok(GraphicsRenderer::Unrendered),

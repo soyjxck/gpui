@@ -70,9 +70,10 @@ Run the hardware recovery test independently of benchmarks:
 ```powershell
 foreach ($api in 'vulkan','dx12') {
     $env:GPUI_WINDOWS_RENDERER = $api
-    cargo test -p gpui_platform_windows --features windows-wgpu,test-support --lib native_window_recovers -- --ignored
+    cargo test -p gpui_platform_windows --features windows-wgpu,test-support --lib native_window_ -- --ignored --test-threads=1
 }
 ```
 
-This injects the device-lost flag, rebuilds the surface and device, checks
-atlas identity, then reads back a scene. It does not reset the display driver.
+These tests inject a surface initialization failure to verify D3D11 fallback
+and a device-lost flag to rebuild the surface and device, check atlas identity,
+then read back a scene. They do not reset the display driver.

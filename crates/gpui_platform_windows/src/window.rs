@@ -1527,19 +1527,20 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
-        let outcome = self
-            .state
-            .renderer
-            .borrow_mut()
-            .draw(scene, self.state.background_appearance.get())
-            .log_err()
-            .unwrap_or(gpui::DrawOutcome::Deferred);
-        #[cfg(feature = "windows-wgpu")]
-        if let GraphicsRenderer::Native(window) = &mut *self.state.renderer.borrow_mut()
-            && (window.renderer.needs_redraw() || outcome == gpui::DrawOutcome::Deferred)
-        {
-            self.state.force_render_pending.set(true);
-        }
+        let outcome = {
+            let mut renderer = self.state.renderer.borrow_mut();
+            let outcome = renderer
+                .draw(scene, self.state.background_appearance.get())
+                .log_err()
+                .unwrap_or(gpui::DrawOutcome::Deferred);
+            #[cfg(feature = "windows-wgpu")]
+            if let GraphicsRenderer::Native(window) = &mut *renderer
+                && (window.renderer.needs_redraw() || outcome == gpui::DrawOutcome::Deferred)
+            {
+                self.state.force_render_pending.set(true);
+            }
+            outcome
+        };
         // As with the display link on macOS, the window goes idle only after a
         // frame that neither presents nor asks for another. This keeps the
         // presentation GPUI sustains after high-rate input going.
@@ -5322,6 +5323,34 @@ mod tests {
     ) -> anyhow::Result<T> {
         let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
         inspect_window_on(platform, window_bounds, titlebar, inspect)
+    }
+
+    #[cfg(all(feature = "windows-wgpu", feature = "test-support"))]
+    #[test]
+    #[ignore = "requires a Windows desktop and GPUI_WINDOWS_RENDERER=vulkan or dx12"]
+    fn native_window_falls_back_after_surface_failure() -> anyhow::Result<()> {
+        use std::rc::Rc;
+        let mut platform = crate::WindowsPlatform::new(false)?;
+        platform.fail_native_surface();
+        let platform = Rc::new(platform);
+        inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |_, hwnd, _| {
+                let window = platform.window_for_test(hwnd).unwrap();
+                let renderer = window.state.renderer.borrow();
+                anyhow::ensure!(matches!(*renderer, super::GraphicsRenderer::D3D11(_)));
+                anyhow::ensure!(
+                    renderer
+                        .gpu_specs()
+                        .unwrap()
+                        .driver_name
+                        .starts_with("d3d11:")
+                );
+                Ok(())
+            },
+        )?
     }
 
     #[cfg(all(feature = "windows-wgpu", feature = "test-support"))]

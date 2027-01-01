@@ -220,6 +220,12 @@ impl WindowsWindowInner {
 
         let restore = self.state.restore_from_minimized.take();
         let should_resize_renderer = restore.is_none();
+        #[cfg(feature = "windows-wgpu")]
+        let should_resize_renderer = should_resize_renderer
+            || matches!(
+                *self.state.renderer.borrow(),
+                super::GraphicsRenderer::Native(_)
+            );
         if let Some(restore_from_minimized) = restore {
             self.state
                 .callbacks

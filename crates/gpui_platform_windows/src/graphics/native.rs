@@ -10,13 +10,28 @@ use windows::Win32::{
     UI::WindowsAndMessaging::GetClientRect,
 };
 
+#[derive(Debug)]
+pub(crate) struct SurfaceInitialization;
+
+impl std::fmt::Display for SurfaceInitialization {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("initializing the Win32 wgpu renderer")
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct NativeSession {
     backend: wgpu::Backend,
     context: GpuContext,
+    #[cfg(test)]
+    pub(crate) fail_surface: bool,
 }
 
 impl NativeSession {
+    pub(crate) fn detach(&self) {
+        self.context.borrow_mut().take();
+    }
+
     pub(crate) fn requested() -> Option<Self> {
         let value = std::env::var("GPUI_WINDOWS_RENDERER").ok()?;
         let backend = match value.as_str() {
@@ -31,6 +46,8 @@ impl NativeSession {
         Some(Self {
             backend,
             context: Default::default(),
+            #[cfg(test)]
+            fail_surface: false,
         })
     }
 
@@ -40,6 +57,8 @@ impl NativeSession {
         size: Size<DevicePixels>,
         previous: Option<Rc<WgpuAtlas>>,
     ) -> Result<WgpuRenderer> {
+        #[cfg(test)]
+        ensure!(!self.fail_surface, "injected surface failure");
         let config = WgpuSurfaceConfig {
             size,
             transparent: false,
