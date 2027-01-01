@@ -562,7 +562,7 @@ fn paint_line(
             let underline_y = row_y + underline_y_offset;
             let strikethrough_y = row_y + (((layout.ascent * 0.5) + baseline_offset) * 0.5);
 
-            for (font_id, mut glyphs) in placed.row.runs() {
+            for (font_id, mut glyphs, order) in placed.row.runs_with_order() {
                 while let Some(glyph) = glyphs.first() {
                     if !active.contains(&glyph.index) {
                         let glyph_x = placed.glyph_x(glyph);
@@ -647,10 +647,7 @@ fn paint_line(
                         }
                     }
 
-                    let count = glyphs[1..]
-                        .iter()
-                        .position(|g| !active.contains(&g.index))
-                        .map_or(glyphs.len(), |i| i + 1);
+                    let count = order.decoration_span_len(glyphs, &active);
                     let (span, rest) = glyphs.split_at(count);
                     glyphs = rest;
                     let run = window.prepare_glyph_run(

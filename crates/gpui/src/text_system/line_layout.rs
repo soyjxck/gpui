@@ -54,7 +54,7 @@ pub struct ShapedGlyphs {
 
 /// Order of source byte indices when visiting glyphs in paint order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum GlyphIndexOrder {
+pub(super) enum GlyphIndexOrder {
     /// The sequence is empty or all indices are equal.
     #[default]
     Constant,
@@ -73,6 +73,32 @@ impl GlyphIndexOrder {
             cmp::Ordering::Equal => Self::Constant,
             cmp::Ordering::Greater => Self::Descending,
         }
+    }
+
+    /// Number of consecutive glyphs sharing the first glyph's decoration.
+    /// A row can start or end partway through a run, but slicing preserves
+    /// monotonicity. For reordered clusters both endpoints can be in range
+    /// even when a glyph in the middle belongs to another decoration.
+    #[inline]
+    pub(super) fn decoration_span_len(
+        self,
+        glyphs: &[ShapedGlyph],
+        active: &Range<usize>,
+    ) -> usize {
+        let Some(last) = glyphs.last() else { return 0 };
+        let covered = match self {
+            Self::Constant => true,
+            Self::Ascending => last.index < active.end,
+            Self::Descending => last.index >= active.start,
+            Self::Unordered => false,
+        };
+        if covered {
+            return glyphs.len();
+        }
+        glyphs[1..]
+            .iter()
+            .position(|glyph| !active.contains(&glyph.index))
+            .map_or(glyphs.len(), |ix| ix + 1)
     }
 
     fn combine(self, other: Self) -> Self {
@@ -608,6 +634,13 @@ impl<'a> VisualRow<'a> {
 
     /// Returns the nonempty run fragments in paint order, with unwrapped glyph positions.
     pub fn runs(self) -> impl DoubleEndedIterator<Item = (FontId, &'a [ShapedGlyph])> {
+        self.runs_with_order()
+            .map(|(font_id, glyphs, _)| (font_id, glyphs))
+    }
+
+    pub(super) fn runs_with_order(
+        self,
+    ) -> impl DoubleEndedIterator<Item = (FontId, &'a [ShapedGlyph], GlyphIndexOrder)> {
         let first = self.start.map_or(0, |at| at.run_ix);
         let limit = self.end.map_or(self.layout.runs.len(), |at| at.run_ix + 1);
         (first..limit).filter_map(move |ix| {
@@ -620,7 +653,7 @@ impl<'a> VisualRow<'a> {
                 .end
                 .filter(|at| at.run_ix == ix)
                 .map_or(run.glyphs.len(), |at| at.glyph_ix);
-            (start < end).then(|| (run.font_id, &run.glyphs[start..end]))
+            (start < end).then(|| (run.font_id, &run.glyphs[start..end], run.glyphs.order))
         })
     }
 
@@ -1737,6 +1770,44 @@ mod tests {
             position: point(px(x), px(0.)),
             index,
             is_emoji: false,
+        }
+    }
+
+    #[test]
+    fn decoration_spans_match_linear_scan_across_clusters_and_wraps() {
+        // Duplicate indices represent a cluster. The first and last glyph
+        // of an unordered run can share a style that its middle glyph lacks.
+        for indices in [
+            [0, 0, 0, 0],
+            [0, 2, 2, 5],
+            [5, 2, 2, 0],
+            [0, 5, 2, 0],
+            [5, 0, 2, 5],
+        ] {
+            let glyphs: ShapedGlyphs = indices
+                .into_iter()
+                .enumerate()
+                .map(|(x, index)| glyph_at(x as f32, index))
+                .collect();
+            for start in 0..glyphs.len() {
+                for end in start + 1..=glyphs.len() {
+                    let fragment = &glyphs[start..end];
+                    for lo in 0..=fragment[0].index {
+                        for hi in fragment[0].index + 1..=6 {
+                            let active = lo..hi;
+                            let expected = fragment
+                                .iter()
+                                .take_while(|glyph| active.contains(&glyph.index))
+                                .count();
+                            assert_eq!(
+                                glyphs.order.decoration_span_len(fragment, &active),
+                                expected,
+                                "indices={indices:?}, fragment={start}..{end}, active={active:?}",
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
