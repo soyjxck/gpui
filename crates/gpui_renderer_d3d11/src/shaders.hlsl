@@ -974,23 +974,25 @@ float3 glass_field(float2 position, Bounds bounds, Corners radii) {
 }
 
 float3 merged_glass_field(float2 position, Backdrop panel) {
+    float3 field;
     [branch]
     if (panel.shape_count == 0u) {
-        return glass_field(position, panel.bounds, panel.corner_radii);
-    }
-    float3 field = glass_field(position, panel.shapes[0].bounds, panel.shapes[0].corner_radii);
-    // Only opposing edges should form a bridge. Parallel outer edges stay put.
-    [unroll]
-    for (uint i = 1u; i < 4u; ++i) {
-        if (i < panel.shape_count) {
-            float3 other = glass_field(position, panel.shapes[i].bounds, panel.shapes[i].corner_radii);
-            float k = max(0.001, panel.blend_radius * saturate(0.5 - 0.5 * dot(field.yz, other.yz)));
-            float t = saturate(0.5 + 0.5 * (other.x - field.x) / k);
-            field = lerp(other, field, t);
-            field.x -= k * t * (1.0 - t);
+        field = glass_field(position, panel.bounds, panel.corner_radii);
+    } else {
+        field = glass_field(position, panel.shapes[0].bounds, panel.shapes[0].corner_radii);
+        // Only opposing edges should form a bridge. Parallel outer edges stay put.
+        [unroll]
+        for (uint i = 1u; i < 4u; ++i) {
+            if (i < panel.shape_count) {
+                float3 other = glass_field(position, panel.shapes[i].bounds, panel.shapes[i].corner_radii);
+                float k = max(0.001, panel.blend_radius * saturate(0.5 - 0.5 * dot(field.yz, other.yz)));
+                float t = saturate(0.5 + 0.5 * (other.x - field.x) / k);
+                field = lerp(other, field, t);
+                field.x -= k * t * (1.0 - t);
+            }
         }
+        field.yz /= max(length(field.yz), 0.0001);
     }
-    field.yz /= max(length(field.yz), 0.0001);
     return field;
 }
 
