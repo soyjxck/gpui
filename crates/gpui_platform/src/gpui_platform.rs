@@ -8,6 +8,17 @@ pub use gpui_platform_web::WebBackendPreference;
 
 use std::rc::Rc;
 
+#[cfg(target_os = "android")]
+pub use gpui_mobile::android;
+
+/// Start GPUI on the NativeActivity thread from the host's `android_main`.
+/// The Android event loop and the application must use the same platform.
+#[cfg(target_os = "android")]
+pub fn android_application(app: &android::AndroidApp) -> gpui::Application {
+    android::jni::init_platform(app);
+    application()
+}
+
 /// Returns a background executor for the current platform.
 pub fn background_executor() -> gpui::BackgroundExecutor {
     current_platform(true).background_executor()
@@ -61,6 +72,7 @@ pub fn web_init() {
 /// Returns the default [`Platform`] for the current OS.
 pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
     cfg_select! {
+        target_os = "android" => android::current_platform(headless),
         target_os = "ios" => gpui_platform_ios::current_platform(headless),
         target_os = "macos" => Rc::new(gpui_platform_macos::MacPlatform::new(headless)),
         target_os = "windows" => Rc::new(

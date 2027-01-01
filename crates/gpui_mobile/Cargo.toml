@@ -6,10 +6,13 @@ authors = ["Balamurali Pandranki <balamurali@live.com>"]
 license = "GPL-3.0-or-later OR AGPL-3.0-or-later OR Apache-2.0"
 description = "Mobile platform support for GPUI — iOS (wgpu/Metal) and Android (wgpu/Vulkan)"
 repository = "https://github.com/itsbalamurali/gpui-mobile"
-homepage = "https://github.com/itsbalamurali/gpui-mobile"
+publish = false
 keywords = ["gui", "mobile", "ios", "android", "gpui"]
 categories = ["gui", "os"]
 readme = "README.md"
+
+[lints]
+workspace = true
 
 [features]
 default = ["url_launcher", "shared_preferences", "path_provider",
@@ -50,21 +53,21 @@ microphone = []
 media_session = []
 
 [lib]
-crate-type = ["staticlib", "cdylib", "rlib"]
+# The host application owns the final staticlib or cdylib and its entry point.
+crate-type = ["rlib"]
 
 # ── shared deps (all platforms) ──────────────────────────────────────────────
 
 [dependencies]
-anyhow       = "1"
+anyhow.workspace = true
 log          = { version = "0.4", features = ["kv_unstable_serde", "serde"] }
-parking_lot  = "0.13"
-futures      = "0.3"
-raw-window-handle = "0.6"
+parking_lot.workspace = true
+futures.workspace = true
+raw-window-handle.workspace = true
 
 # ── GPUI core crate (provides Platform trait, event types, geometry, etc.) ───
-# Official Zed `gpui` from crates.io. `gpui_wgpu` below is the official
-# `gpui_renderer_wgpu` crate, renamed here so the source paths stay short.
-gpui = { version = "=0.3.0", default-features = false }
+# The adapter and both renderers use one workspace copy of GPUI.
+gpui.workspace = true
 
 # ── iOS ──────────────────────────────────────────────────────────────────────
 
@@ -76,13 +79,13 @@ objc2 = "0.6"
 core-foundation     = "0.10"
 core-foundation-sys = "0.8"
 core-graphics       = "0.24"
-core-text           = "=21.0.0"
+core-text.workspace = true
 uuid                = { version = "1", features = ["v4", "v5"] }
 block2              = "0.6"
 
 # wgpu renderer (Metal backend on iOS/Android)
-gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0", features = ["font-kit"] }
-wgpu = "31.0.1"
+gpui_wgpu = { package = "gpui_renderer_wgpu", path = "../gpui_renderer_wgpu", features = ["font-kit"] }
+
 
 # Text / font stack
 pathfinder_geometry = "0.5"
@@ -124,25 +127,13 @@ android_logger = "0.15"
 
 # wgpu renderer (Vulkan backend on Android)
 # Android uses Cosmic Text and system fonts; font-kit pulls in desktop Fontconfig.
-gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0" }
+gpui_wgpu = { package = "gpui_renderer_wgpu", path = "../gpui_renderer_wgpu" }
 
 # rustc-hash is required by the PlatformKeyboardMapper trait signature
-rustc-hash = "2"
+rustc-hash.workspace = true
 uuid       = { version = "1", features = ["v5"] }
 
 # ── dev ──────────────────────────────────────────────────────────────────────
 
 [dev-dependencies]
-gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
-
-# ── profiles ─────────────────────────────────────────────────────────────────
-
-[profile.release]
-opt-level     = 3
-lto           = "thin"
-codegen-units = 1
-strip         = true
-
-[profile.dev]
-opt-level = 0
-debug     = true
+gpui = { workspace = true, features = ["test-support"] }

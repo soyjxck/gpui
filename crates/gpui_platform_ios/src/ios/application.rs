@@ -1,16 +1,15 @@
 use super::{CallbackSlot, platform::IosPlatformState, window::IosWindowState};
 use gpui::{AppLifecyclePhase, WindowVisibility};
-use gpui_platform_apple::main_thread_marker;
+use gpui_platform_apple::{display_link::DisplayLinkFrames, main_thread_marker};
 use objc2::{
     ClassType, DefinedClass, MainThreadOnly, Message, define_class, extern_class, extern_methods,
     msg_send,
     rc::{Allocated, Retained},
     runtime::AnyObject,
-    sel,
 };
 use objc2_foundation::{
-    NSDictionary, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSSet, NSString,
-    NSUserActivity, NSUserActivityTypeBrowsingWeb,
+    NSDictionary, NSObject, NSObjectProtocol, NSSet, NSString, NSUserActivity,
+    NSUserActivityTypeBrowsingWeb,
 };
 use objc2_quartz_core::CADisplayLink;
 use objc2_ui_kit::{
@@ -32,8 +31,7 @@ pub(super) struct IosApplicationState {
     pub(super) app_lifecycle: CallbackSlot<Box<dyn FnMut(AppLifecyclePhase)>>,
     pub(super) memory_warning: CallbackSlot<Box<dyn FnMut()>>,
     scene: RefCell<Option<Retained<UIWindowScene>>>,
-    // The link retains its delegate target, which only weakly references this state.
-    display_link: RefCell<Option<Retained<CADisplayLink>>>,
+    display_link: RefCell<Option<Rc<DisplayLinkFrames>>>,
     windows: RefCell<Vec<Weak<IosWindowState>>>,
 }
 
@@ -71,11 +69,10 @@ pub(super) fn run(platform: &Rc<IosPlatformState>, on_finish_launching: Box<dyn 
 }
 
 impl IosApplicationState {
-    fn set_display_link_paused(&self, paused: bool) {
-        let display_link = self.display_link.borrow().clone();
-        if let Some(display_link) = display_link {
-            display_link.setPaused(paused);
-        }
+    // Look up the current link at wake time. Windows can predate the link
+    // or survive its replacement when UIKit reconnects the scene.
+    pub(super) fn display_link(&self) -> Option<Rc<DisplayLinkFrames>> {
+        self.display_link.borrow().clone()
     }
 
     fn stop_display_link(&self) {
@@ -287,13 +284,6 @@ define_class!(
             let this = this.set_ivars(platform);
             unsafe { msg_send![super(this), init] }
         }
-
-        #[unsafe(method(renderFrame:))]
-        fn render_frame(&self, _display_link: &CADisplayLink) {
-            if let Some(platform) = self.ivars().upgrade() {
-                platform.application.with_windows(IosWindowState::request_frame);
-            }
-        }
     }
 
     unsafe impl UISceneDelegate for SceneDelegate {
@@ -329,16 +319,29 @@ define_class!(
             }
 
             application.stop_display_link();
-            let display_link = unsafe {
-                let display_link =
-                    CADisplayLink::displayLinkWithTarget_selector(self, sel!(renderFrame:));
-                display_link.setPaused(true);
-                display_link.addToRunLoop_forMode(
-                    &NSRunLoop::mainRunLoop(),
-                    NSRunLoopCommonModes,
-                );
-                display_link
-            };
+            let weak_platform = Rc::downgrade(&platform);
+            let display_link = Rc::new(DisplayLinkFrames::new(
+                self.mtm(),
+                |target, selector| {
+                    // SAFETY: DisplayLinkFrames supplies a main-thread target
+                    // implementing this CADisplayLink callback selector.
+                    unsafe { CADisplayLink::displayLinkWithTarget_selector(target, selector) }
+                },
+                move || {
+                    let Some(platform) = weak_platform.upgrade() else {
+                        return;
+                    };
+                    let application = &platform.application;
+                    let Some(link) = application.display_link() else {
+                        return;
+                    };
+                    // The link belongs to the scene. A wake or present by any
+                    // window keeps it running for the next refresh.
+                    link.begin_frame();
+                    application.with_windows(IosWindowState::request_frame);
+                    link.end_frame();
+                },
+            ));
             *application.display_link.borrow_mut() = Some(display_link);
         }
 
@@ -354,7 +357,9 @@ define_class!(
         #[unsafe(method(sceneWillEnterForeground:))]
         fn will_enter_foreground(&self, scene: &UIScene) {
             if let Some(platform) = self.platform_for_scene(scene) {
-                platform.application.set_display_link_paused(false);
+                if let Some(link) = platform.application.display_link() {
+                    link.resume();
+                }
                 platform.application.notify_app_lifecycle(AppLifecyclePhase::Foreground);
             }
         }
@@ -376,7 +381,9 @@ define_class!(
         #[unsafe(method(sceneDidEnterBackground:))]
         fn did_enter_background(&self, scene: &UIScene) {
             if let Some(platform) = self.platform_for_scene(scene) {
-                platform.application.set_display_link_paused(true);
+                if let Some(link) = platform.application.display_link() {
+                    link.stop();
+                }
                 platform.application.notify_app_lifecycle(AppLifecyclePhase::Background);
             }
         }

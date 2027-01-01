@@ -10,6 +10,10 @@
 
 GPUI is a GPU-accelerated UI framework for Rust from the creators of [Zed](https://zed.dev) and [Delta](https://delta.dev). It runs natively on macOS, Windows, Linux, and in the browser via WebAssembly (with experimental iOS support), and is free and open source under Apache-2.0.
 
+This Hibiki fork also includes [GPUI Mobile](crates/gpui_mobile/README.md).
+Android uses the workspace wgpu renderer. iOS uses native Metal by default
+and can also be hosted through the mobile wgpu adapter.
+
 ## Pre-1.0 Status
 
 GPUI is pre-1.0 and evolves actively alongside Zed and Delta, so releases can include breaking API changes.

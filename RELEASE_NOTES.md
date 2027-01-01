@@ -43,6 +43,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui_platform: Start an Android NativeActivity with `android_application` and the bundled GPUI Mobile adapter. An alternative iOS wgpu host is available through `gpui-mobile`.
 - gpui: Use `Scene::opaque_quad_prefix_len` to find quads eligible for the opaque pass before the first backdrop.
 - gpui: Refract the live scene behind rounded panels with `Styled::backdrop_refraction` or `Window::paint_backdrop`.
 - gpui: Add curved bevels, highlights and adaptive blur with `Styled::liquid_glass`. Merge up to four rounded shapes per surface with `Window::paint_liquid_glass`.
@@ -50,6 +51,9 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
+- gpui: Record layer boundaries during painting to reduce CPU work when replaying scenes with glass panels and native views.
+- gpui_platform_ios: Pause the scene display link while idle and resume on redraw or foreground entry.
+- gpui-mobile: Reduce per-event work when tracking touches during scrolling and pinch gestures.
 - gpui: Select the next draw batch in a single scan. Metal, Direct3D 11 and wgpu now skip occluded pixels behind the first backdrop.
 - gpui_platform_apple: Size temporary glass textures to the sampled area and render independent adjacent panels in one pass.
 

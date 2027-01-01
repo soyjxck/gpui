@@ -25,15 +25,15 @@
 //! ## Usage
 //!
 //! ```rust,no_run
-//! use gpui_mobile::platform_view::{PlatformViewRegistry, PlatformViewParams};
+//! use gpui_mobile::platform_view::{
+//!     PlatformViewFactory, PlatformViewHandle, PlatformViewParams, PlatformViewRegistry,
+//! };
 //!
-//! // Register a factory (typically in package init)
-//! PlatformViewRegistry::global().register("video_player", Box::new(MyVideoFactory));
-//!
-//! // Create a view
-//! let handle = PlatformViewRegistry::global()
-//!     .create_view("video_player", PlatformViewParams::default())
-//!     .unwrap();
+//! fn open_video(factory: Box<dyn PlatformViewFactory>) -> Result<PlatformViewHandle, String> {
+//!     let registry = PlatformViewRegistry::global();
+//!     registry.register("video_player", factory);
+//!     registry.create_view("video_player", PlatformViewParams::default())
+//! }
 //! ```
 
 use std::collections::HashMap;

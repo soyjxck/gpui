@@ -1,6 +1,6 @@
 //! Non-blocking UIKit implementation of GPUI's file prompt.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use futures::channel::oneshot;
 use gpui::PathPromptOptions;
 use objc2::{

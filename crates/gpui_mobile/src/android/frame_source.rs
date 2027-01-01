@@ -42,8 +42,9 @@ use std::{
     cell::RefCell,
     ptr,
     sync::{
+        Mutex, OnceLock,
         atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
-        mpsc, Mutex, OnceLock,
+        mpsc,
     },
     time::{Duration, Instant},
 };

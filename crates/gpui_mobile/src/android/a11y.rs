@@ -27,9 +27,9 @@
 //!
 //! [`PlatformWindow::a11y_tree_update`]: gpui::PlatformWindow::a11y_tree_update
 
-use accesskit_android::{jni as jni21, InjectingAdapter};
-use gpui::accesskit::{ActionHandler, ActionRequest, ActivationHandler, Affine, Rect, TreeUpdate};
+use accesskit_android::{InjectingAdapter, jni as jni21};
 use gpui::A11yCallbacks;
+use gpui::accesskit::{ActionHandler, ActionRequest, ActivationHandler, Affine, Rect, TreeUpdate};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 

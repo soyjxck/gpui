@@ -28,8 +28,18 @@ runtime_shaders = ["gpui_platform_macos/runtime_shaders", "gpui_platform_ios/run
 wayland = ["gpui_platform_linux/wayland"]
 x11 = ["gpui_platform_linux/x11"]
 
+[[example]]
+name = "android_smoke"
+crate-type = ["cdylib"]
+test = false
+
 [[bench]]
 name = "backdrops"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
+name = "layer_build"
 harness = false
 required-features = ["bench-support"]
 
@@ -83,6 +93,9 @@ criterion.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform_macos.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+gpui-mobile.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
 gpui_platform_ios.workspace = true

@@ -34,12 +34,9 @@
 //!
 //! Main thread only, like everything in GPUI.
 
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
-use gpui::{px, Pixels, Point, TouchEvent, TouchId, TouchPhase};
+use gpui::{Pixels, Point, TouchEvent, TouchId, TouchPhase, px};
 
 /// Longer than any fling the recognizer runs: iOS physics coasts ~3.4 s from
 /// its 8000 px/s cap to a stop; Android's spline is shorter.
@@ -53,13 +50,14 @@ const PAN_SLOP: Pixels = px(8.);
 /// that would otherwise catch it. `next_id` allocates synthetic contact IDs
 /// from the same sequence as the platform's real ones.
 pub(crate) struct FlingGuard {
-    /// Where each live contact began, and whether it has moved past the slop.
-    contacts: HashMap<TouchId, Contact>,
+    /// One or two contacts are typical. Scan these directly on each move.
+    contacts: Vec<Contact>,
     /// Momentum may be running until this instant.
     momentum_until: Option<Instant>,
 }
 
 struct Contact {
+    id: TouchId,
     start: Point<Pixels>,
     panned: bool,
 }
@@ -67,7 +65,7 @@ struct Contact {
 impl FlingGuard {
     pub(crate) fn new() -> Self {
         Self {
-            contacts: HashMap::new(),
+            contacts: Vec::new(),
             momentum_until: None,
         }
     }
@@ -80,19 +78,24 @@ impl FlingGuard {
         next_id: impl FnOnce() -> TouchId,
         mut emit: impl FnMut(TouchEvent),
     ) {
-        self.relay_at(event, Instant::now(), next_id, &mut emit);
+        // Only a pan release or a contact catching a fling needs the clock.
+        self.relay_at(event, Instant::now, next_id, &mut emit);
     }
 
     fn relay_at(
         &mut self,
         event: TouchEvent,
-        now: Instant,
+        now: impl FnOnce() -> Instant,
         next_id: impl FnOnce() -> TouchId,
         emit: &mut impl FnMut(TouchEvent),
     ) {
         match event.phase {
             TouchPhase::Started => {
-                if self.momentum_until.take().is_some_and(|until| now < until) {
+                if self
+                    .momentum_until
+                    .take()
+                    .is_some_and(|until| now() < until)
+                {
                     let id = next_id();
                     for phase in [TouchPhase::Started, TouchPhase::Cancelled] {
                         emit(TouchEvent {
@@ -104,34 +107,33 @@ impl FlingGuard {
                         });
                     }
                 }
-                self.contacts.insert(
-                    event.id,
-                    Contact {
-                        start: event.position,
-                        panned: false,
-                    },
-                );
+                let contact = Contact {
+                    id: event.id,
+                    start: event.position,
+                    panned: false,
+                };
+                if let Some(active) = self.contacts.iter_mut().find(|c| c.id == event.id) {
+                    *active = contact;
+                } else {
+                    self.contacts.push(contact);
+                }
             }
             TouchPhase::Moved => {
-                if let Some(contact) = self.contacts.get_mut(&event.id) {
+                if let Some(contact) = self.contacts.iter_mut().find(|c| c.id == event.id) {
                     if !contact.panned {
                         let travelled = event.position - contact.start;
                         contact.panned = travelled.magnitude() > f64::from(PAN_SLOP);
                     }
                 }
             }
-            TouchPhase::Ended => {
-                if self
-                    .contacts
-                    .remove(&event.id)
-                    .is_some_and(|contact| contact.panned)
-                {
-                    self.momentum_until = Some(now + MOMENTUM_WINDOW);
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                if let Some(index) = self.contacts.iter().position(|c| c.id == event.id) {
+                    let contact = self.contacts.swap_remove(index);
+                    // A cancelled pan never flings.
+                    if contact.panned && event.phase == TouchPhase::Ended {
+                        self.momentum_until = Some(now() + MOMENTUM_WINDOW);
+                    }
                 }
-            }
-            // A cancelled pan never flings.
-            TouchPhase::Cancelled => {
-                self.contacts.remove(&event.id);
             }
         }
         emit(event);
@@ -165,7 +167,7 @@ mod tests {
         for event in events {
             guard.relay_at(
                 event,
-                now,
+                || now,
                 || {
                     next_id += 1;
                     TouchId(next_id)
@@ -257,6 +259,74 @@ mod tests {
     }
 
     #[test]
+    fn only_pan_release_and_possible_fling_interruption_check_the_clock() {
+        let mut guard = FlingGuard::new();
+        let now = Instant::now();
+        let mut reads = 0;
+        let mut relay = |phase, y| {
+            guard.relay_at(
+                touch(1, phase, 0., y),
+                || {
+                    reads += 1;
+                    now
+                },
+                || TouchId(100),
+                &mut |_| {},
+            );
+            reads
+        };
+        assert_eq!(relay(TouchPhase::Started, 0.), 0);
+        assert_eq!(relay(TouchPhase::Moved, 5.), 0);
+        assert_eq!(relay(TouchPhase::Ended, 5.), 0);
+        assert_eq!(relay(TouchPhase::Started, 0.), 0);
+        assert_eq!(relay(TouchPhase::Moved, 30.), 0);
+        assert_eq!(relay(TouchPhase::Ended, 30.), 1);
+        assert_eq!(relay(TouchPhase::Started, 35.), 2);
+        assert_eq!(relay(TouchPhase::Cancelled, 35.), 2);
+    }
+
+    #[test]
+    fn releasing_a_second_contact_preserves_the_first_pan() {
+        let mut guard = FlingGuard::new();
+        let now = Instant::now();
+        let events = relay_all(
+            &mut guard,
+            now,
+            [
+                touch(1, TouchPhase::Started, 10., 20.),
+                touch(2, TouchPhase::Started, 20., 20.),
+                touch(1, TouchPhase::Moved, 10., 40.),
+                touch(2, TouchPhase::Ended, 20., 20.),
+                touch(3, TouchPhase::Started, 30., 20.),
+                touch(1, TouchPhase::Ended, 10., 40.),
+                touch(3, TouchPhase::Cancelled, 30., 20.),
+            ],
+        );
+        assert_eq!(events.len(), 7);
+        let next = relay_all(&mut guard, now, [touch(4, TouchPhase::Started, 4., 4.)]);
+        assert_eq!(next.len(), 3);
+        assert_eq!(next[1].1, TouchPhase::Cancelled);
+    }
+
+    #[test]
+    fn a_repeated_start_discards_only_its_own_previous_motion() {
+        let mut guard = FlingGuard::new();
+        let now = Instant::now();
+        let events = relay_all(
+            &mut guard,
+            now,
+            [
+                touch(1, TouchPhase::Started, 10., 20.),
+                touch(1, TouchPhase::Moved, 10., 40.),
+                touch(1, TouchPhase::Started, 10., 40.),
+                touch(1, TouchPhase::Ended, 10., 40.),
+                touch(2, TouchPhase::Started, 10., 20.),
+            ],
+        );
+        assert_eq!(events.len(), 5);
+    }
+
+    #[test]
     fn a_tap_does_not_arm_the_guard() {
         let mut guard = FlingGuard::new();
         let now = Instant::now();
@@ -314,8 +384,8 @@ mod tests {
     #[gpui::test]
     fn a_contact_that_lands_on_a_fling_is_still_offered_as_a_drag(cx: &mut gpui::TestAppContext) {
         use gpui::{
-            canvas, div, Context, IntoElement, ParentElement, Render, Styled, TouchDragEvent,
-            Window,
+            Context, IntoElement, ParentElement, Render, Styled, TouchDragEvent, Window, canvas,
+            div,
         };
         use std::{cell::Cell, rc::Rc};
 
@@ -334,7 +404,6 @@ mod tests {
                     canvas(
                         |_, _, _| (),
                         move |_, _, window, _| {
-                            let claimed = claimed.clone();
                             window.on_mouse_event(
                                 move |event: &TouchDragEvent, phase, window, cx| {
                                     if phase.bubble()

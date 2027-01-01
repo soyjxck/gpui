@@ -636,6 +636,16 @@ impl IosWindowState {
         }
     }
 
+    fn wake_frame(&self) {
+        if let Some(link) = self
+            .platform
+            .upgrade()
+            .and_then(|p| p.application.display_link())
+        {
+            link.wake();
+        }
+    }
+
     pub(super) fn request_frame(&self) {
         self.request_frame_callback.with(|callback| {
             let force_render = self.force_next_frame.replace(false);
@@ -737,6 +747,9 @@ impl IosWindowState {
 
     pub(crate) fn notify_visibility_change(&self, visibility: WindowVisibility) {
         if self.visibility.replace(visibility) != visibility {
+            if visibility == WindowVisibility::Visible {
+                self.force_next_frame.set(true);
+            }
             self.visibility_callback
                 .with(|callback| callback(visibility));
         }
@@ -955,6 +968,19 @@ impl PlatformWindow for IosWindow {
         true
     }
 
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let window = Rc::downgrade(&self.state);
+        Some(Rc::new(move || {
+            if let Some(window) = window.upgrade() {
+                window.wake_frame();
+            }
+        }))
+    }
+
+    fn schedule_frame(&self) {
+        self.wake_frame();
+    }
+
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.request_frame_callback.set(callback);
     }
@@ -1005,6 +1031,13 @@ impl PlatformWindow for IosWindow {
 
     fn draw(&self, scene: &Scene) {
         self.renderer.lock().draw(scene);
+        if let Some(link) = self
+            .platform
+            .upgrade()
+            .and_then(|p| p.application.display_link())
+        {
+            link.did_present();
+        }
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

@@ -7,6 +7,8 @@
 //! ## Usage
 //!
 //! ```rust,no_run
+//! use gpui::{div, prelude::*};
+//! use std::sync::Arc;
 //! use gpui_mobile::components::platform_view_element::platform_view_element;
 //! use gpui_mobile::platform_view::PlatformViewHandle;
 //!
@@ -18,7 +20,7 @@
 //! ```
 
 use crate::platform_view::{PlatformViewBounds, PlatformViewHandle};
-use gpui::{div, ParentElement, Styled};
+use gpui::{ParentElement, Styled, div};
 use std::sync::Arc;
 
 /// Create a GPUI element that hosts a native platform view.

@@ -38,13 +38,32 @@ impl PaddedBool32 {
     }
 }
 
+#[derive(Default)]
 struct Layer {
+    /// Each completed run is followed by the paint operation at this index.
+    /// Ordinary layers only use the inline run.
+    splits: Vec<(LayerRun, usize)>,
+    run: LayerRun,
+}
+
+/// Primitives that may share a draw order. Child layers leave gaps in the
+/// recorded indices, but all of the parent's runs precede its children.
+struct LayerRun {
     primitives: SmallVec<[Range<usize>; 1]>,
     bounds: Bounds<ScaledPixels>,
     max_kind: PrimitiveKind,
     max_shared_kind: PrimitiveKind,
-    /// Whether something in the layer must be drawn in paint order.
-    needs_split: bool,
+}
+
+impl Default for LayerRun {
+    fn default() -> Self {
+        Self {
+            primitives: SmallVec::new(),
+            bounds: Bounds::default(),
+            max_kind: PrimitiveKind::Shadow,
+            max_shared_kind: PrimitiveKind::NativeView,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -145,13 +164,7 @@ impl Scene {
 
     pub fn push_layer(&mut self) {
         self.layer_stack.push(self.layers.len());
-        self.layers.push_back(Layer {
-            primitives: SmallVec::new(),
-            bounds: Bounds::default(),
-            max_kind: PrimitiveKind::Shadow,
-            max_shared_kind: PrimitiveKind::NativeView,
-            needs_split: false,
-        });
+        self.layers.push_back(Layer::default());
         self.paint_operations.push(PaintOperation::StartLayer);
     }
 
@@ -166,63 +179,26 @@ impl Scene {
     }
 
     fn insert_layer(&mut self, layer: Layer) {
-        if layer.primitives.is_empty() {
-            return;
-        }
-        if layer.needs_split {
-            self.insert_split_layer(layer);
-            return;
-        }
-        let order =
-            self.primitive_bounds
-                .insert(layer.bounds, layer.max_kind, layer.max_shared_kind);
-        for index in layer.primitives.into_iter().flatten() {
+        for (run, index) in layer.splits {
+            self.insert_layer_run(run);
             if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
-                let primitive = primitive.clone();
-                self.push_primitive(primitive, order);
+                self.insert_single_primitive(primitive.clone(), primitive.clipped_bounds());
             }
         }
+        self.insert_layer_run(layer.run);
     }
 
-    /// A layer normally draws its primitives by kind. A native view erases
-    /// what came before it and a backdrop samples it, so split the layer at
-    /// each such primitive. Nested layers still go above their parent.
-    fn insert_split_layer(&mut self, layer: Layer) {
-        let mut part = Vec::new();
-        for index in layer.primitives.into_iter().flatten() {
-            let PaintOperation::Primitive(primitive) = &self.paint_operations[index] else {
-                continue;
-            };
-            let primitive = primitive.clone();
-            if primitive.kind().splits_layer() {
-                self.insert_layer_part(std::mem::take(&mut part));
-                let bounds = primitive.clipped_bounds();
-                self.insert_single_primitive(primitive, bounds);
-            } else {
-                part.push(primitive);
-            }
-        }
-        self.insert_layer_part(part);
-    }
-
-    fn insert_layer_part(&mut self, primitives: Vec<Primitive>) {
-        let Some(first) = primitives.first() else {
+    fn insert_layer_run(&mut self, run: LayerRun) {
+        if run.primitives.is_empty() {
             return;
-        };
-        let mut bounds = first.clipped_bounds();
-        let mut max_kind = PrimitiveKind::Shadow;
-        let mut max_shared_kind = PrimitiveKind::NativeView;
-        for primitive in &primitives {
-            let kind = primitive.kind();
-            bounds = bounds.join(&primitive.clipped_bounds());
-            max_kind = max_kind.max(kind);
-            max_shared_kind = max_shared_kind.min(kind.max_shared_kind());
         }
         let order = self
             .primitive_bounds
-            .insert(bounds, max_kind, max_shared_kind);
-        for primitive in primitives {
-            self.push_primitive(primitive, order);
+            .insert(run.bounds, run.max_kind, run.max_shared_kind);
+        for index in run.primitives.into_iter().flatten() {
+            if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
+                self.push_primitive(primitive.clone(), order);
+            }
         }
     }
 
@@ -247,14 +223,21 @@ impl Scene {
         if let Some(&layer) = self.layer_stack.last()
             && let Some(layer) = self.layers.get_mut(layer)
         {
-            layer.bounds = layer.bounds.join(&clipped_bounds);
-            layer.max_kind = layer.max_kind.max(kind);
-            layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
-            layer.needs_split |= kind.splits_layer();
             let index = self.paint_operations.len();
-            match layer.primitives.last_mut() {
-                Some(range) if range.end == index => range.end += 1,
-                _ => layer.primitives.push(index..index + 1),
+            // A native view erases earlier content and a backdrop samples it.
+            // Close the run now, while we already have the bounds and kind,
+            // instead of copying and remeasuring every primitive on pop.
+            if kind.splits_layer() {
+                layer.splits.push((std::mem::take(&mut layer.run), index));
+            } else {
+                let run = &mut layer.run;
+                run.bounds = run.bounds.join(&clipped_bounds);
+                run.max_kind = run.max_kind.max(kind);
+                run.max_shared_kind = run.max_shared_kind.min(kind.max_shared_kind());
+                match run.primitives.last_mut() {
+                    Some(range) if range.end == index => range.end += 1,
+                    _ => run.primitives.push(index..index + 1),
+                }
             }
         } else {
             self.insert_single_primitive(primitive.clone(), clipped_bounds);
@@ -1730,6 +1713,49 @@ mod tests {
         scene.insert_primitive(quad(0.));
         scene.finish();
         assert_eq!(scene.opaque_quad_prefix_len(), 0);
+    }
+
+    #[test]
+    fn split_layers_keep_empty_runs_and_gaps_around_children_in_paint_order() {
+        let mut cached = Scene::default();
+        cached.push_layer();
+        cached.insert_primitive(backdrop(0.));
+        cached.insert_primitive(PaintNativeView {
+            order: 0,
+            id: NativeViewId::for_test(1),
+            hitbox_id: HitboxId::placeholder(),
+            bounds: square(0.),
+            content_mask: ContentMask { bounds: square(0.) },
+            background: Hsla::default(),
+        });
+        cached.insert_primitive(quad(1.));
+        cached.push_layer();
+        cached.insert_primitive(quad(2.));
+        cached.pop_layer();
+        cached.insert_primitive(quad(3.));
+        cached.insert_primitive(backdrop(4.));
+        cached.pop_layer();
+        cached.finish();
+
+        let mut scene = Scene::default();
+        scene.replay(0..cached.len(), &cached);
+        assert_eq!(
+            batch_labels(&mut scene),
+            [
+                "backdrops (1)",
+                "native views (1)",
+                "quads (2)",
+                "backdrops (1)",
+                "quads (1)"
+            ]
+        );
+        // Both pieces of the interrupted run share one draw order. Its
+        // child comes last, even after the final backdrop of the parent.
+        assert_eq!(scene.quads[0].order, scene.quads[1].order);
+        assert_eq!(scene.quads[0].bounds, square(1.));
+        assert_eq!(scene.quads[1].bounds, square(3.));
+        assert_eq!(scene.quads[2].bounds, square(2.));
+        assert!(scene.backdrops[1].order < scene.quads[2].order);
     }
 
     #[test]

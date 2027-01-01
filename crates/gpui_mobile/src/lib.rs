@@ -12,7 +12,7 @@
 //!
 //! ## Integration with GPUI
 //!
-//! This crate depends on the official Zed `gpui` crate (0.3.0, from crates.io)
+//! This crate uses the local `gpui` workspace dependency
 //! for all core types: `Platform`, `PlatformWindow`, `PlatformDisplay`,
 //! `Pixels`, `DevicePixels`, `Size`, `Point`, `Bounds`, event types, text
 //! system traits, etc. It also depends on `gpui_renderer_wgpu` (imported as
@@ -61,8 +61,10 @@
 //! ```rust,no_run
 //! # #[cfg(target_os = "android")]
 //! # {
-//! use gpui_mobile::current_platform;
-//! let platform = current_platform(false);
+//! # fn start(app: gpui_mobile::android::AndroidApp) {
+//! gpui_mobile::android::jni::init_platform(&app);
+//! let platform = gpui_mobile::current_platform(false);
+//! # }
 //! # }
 //! ```
 
@@ -424,12 +426,12 @@ pub mod android;
 // ── public re-exports ────────────────────────────────────────────────────────
 
 #[cfg(target_os = "ios")]
-pub use ios::{current_platform, IosPlatform};
+pub use ios::{IosPlatform, current_platform};
 
 #[cfg(target_os = "android")]
-pub use android::{current_platform, AndroidPlatform};
+pub use android::{AndroidPlatform, current_platform};
 
-pub use target_platform::{target_platform, TargetPlatform, DEFAULT_PLATFORM};
+pub use target_platform::{DEFAULT_PLATFORM, TargetPlatform, target_platform};
 
 // ── fallback for non-mobile host builds (e.g. documentation / CI) ────────────
 

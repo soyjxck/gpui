@@ -11,8 +11,6 @@
 //!
 //! Plain `std`, so it is unit-tested on the host with `cargo test --lib pinch`.
 
-use std::collections::HashMap;
-
 /// A pinch phase, the same four as `gpui::TouchPhase`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PinchPhase {
@@ -44,14 +42,21 @@ pub(crate) enum PointerPhase {
 
 const MIN_DISTANCE: f32 = 1.0e-3;
 
+#[derive(Clone, Copy)]
+struct Pointer {
+    id: i32,
+    x: f32,
+    y: f32,
+}
+
 #[derive(Default)]
 pub(crate) struct PinchTracker {
-    /// Every pointer that is down, by the platform's pointer id, in the order they landed.
-    pointers: HashMap<i32, (f32, f32)>,
-    order: Vec<i32>,
-    /// The two pointers of the running pinch.
-    pair: Option<(i32, i32)>,
-    last_distance: f32,
+    // A touch stream usually has one or two contacts. Keep their positions
+    // in arrival order so neither moving nor reading the pair needs hashing.
+    pointers: Vec<Pointer>,
+    // Only two contacts can start a pinch. Later arrivals append to the
+    // vector, and lifting either of the first two always ends the pinch.
+    last_distance: Option<f32>,
 }
 
 impl PinchTracker {
@@ -59,14 +64,14 @@ impl PinchTracker {
         Self::default()
     }
 
-    fn midpoint_and_distance(&self, (a, b): (i32, i32)) -> Option<(f32, f32, f32)> {
-        let (ax, ay) = *self.pointers.get(&a)?;
-        let (bx, by) = *self.pointers.get(&b)?;
-        Some((
-            (ax + bx) * 0.5,
-            (ay + by) * 0.5,
-            ((ax - bx).powi(2) + (ay - by).powi(2)).sqrt(),
-        ))
+    fn midpoint_and_distance(&self) -> (f32, f32, f32) {
+        let a = self.pointers[0];
+        let b = self.pointers[1];
+        (
+            (a.x + b.x) * 0.5,
+            (a.y + b.y) * 0.5,
+            ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt(),
+        )
     }
 
     /// Feeds one pointer update; `Some` when it moves the pinch.
@@ -77,42 +82,43 @@ impl PinchTracker {
         x: f32,
         y: f32,
     ) -> Option<PinchStep> {
+        let index = self.pointers.iter().position(|p| p.id == id);
+        let pointer = Pointer { id, x, y };
         match phase {
             PointerPhase::Down => {
-                if self.pointers.insert(id, (x, y)).is_none() {
-                    self.order.push(id);
+                if let Some(i) = index {
+                    self.pointers[i] = pointer;
+                } else {
+                    self.pointers.push(pointer);
                 }
-                if self.pair.is_none() && self.order.len() == 2 {
-                    let pair = (self.order[0], self.order[1]);
-                    let (mx, my, distance) = self.midpoint_and_distance(pair)?;
-                    if distance < MIN_DISTANCE {
-                        return None;
-                    }
-                    self.pair = Some(pair);
-                    self.last_distance = distance;
-                    return Some(PinchStep {
-                        phase: PinchPhase::Started,
-                        x: mx,
-                        y: my,
-                        delta: 0.0,
-                    });
-                }
-                None
-            }
-            PointerPhase::Move => {
-                let entry = self.pointers.get_mut(&id)?;
-                let moved = *entry != (x, y);
-                *entry = (x, y);
-                let pair = self.pair?;
-                if !moved || (id != pair.0 && id != pair.1) {
+                if self.last_distance.is_some() || self.pointers.len() != 2 {
                     return None;
                 }
-                let (mx, my, distance) = self.midpoint_and_distance(pair)?;
+                let (mx, my, distance) = self.midpoint_and_distance();
                 if distance < MIN_DISTANCE {
                     return None;
                 }
-                let delta = distance / self.last_distance.max(MIN_DISTANCE) - 1.0;
-                self.last_distance = distance;
+                self.last_distance = Some(distance);
+                Some(PinchStep {
+                    phase: PinchPhase::Started,
+                    x: mx,
+                    y: my,
+                    delta: 0.0,
+                })
+            }
+            PointerPhase::Move => {
+                let i = index?;
+                let old = std::mem::replace(&mut self.pointers[i], pointer);
+                let previous = self.last_distance?;
+                if i >= 2 || (old.x, old.y) == (x, y) {
+                    return None;
+                }
+                let (mx, my, distance) = self.midpoint_and_distance();
+                if distance < MIN_DISTANCE {
+                    return None;
+                }
+                let delta = distance / previous.max(MIN_DISTANCE) - 1.0;
+                self.last_distance = Some(distance);
                 Some(PinchStep {
                     phase: PinchPhase::Moved,
                     x: mx,
@@ -121,27 +127,25 @@ impl PinchTracker {
                 })
             }
             PointerPhase::Up | PointerPhase::Cancel => {
-                let step = match self.pair {
-                    Some(pair) if id == pair.0 || id == pair.1 => {
-                        // The lifting finger's own last position, if it moved with this event.
-                        self.pointers.insert(id, (x, y));
-                        let (mx, my, _) = self.midpoint_and_distance(pair)?;
-                        self.pair = None;
-                        Some(PinchStep {
-                            phase: if phase == PointerPhase::Up {
-                                PinchPhase::Ended
-                            } else {
-                                PinchPhase::Cancelled
-                            },
-                            x: mx,
-                            y: my,
-                            delta: 0.0,
-                        })
-                    }
-                    _ => None,
+                let i = index?;
+                let step = if i < 2 && self.last_distance.take().is_some() {
+                    // Include the lifting finger's final movement.
+                    self.pointers[i] = pointer;
+                    let (mx, my, _) = self.midpoint_and_distance();
+                    Some(PinchStep {
+                        phase: if phase == PointerPhase::Up {
+                            PinchPhase::Ended
+                        } else {
+                            PinchPhase::Cancelled
+                        },
+                        x: mx,
+                        y: my,
+                        delta: 0.0,
+                    })
+                } else {
+                    None
                 };
-                self.pointers.remove(&id);
-                self.order.retain(|p| *p != id);
+                self.pointers.remove(i);
                 step
             }
         }
@@ -249,6 +253,33 @@ mod tests {
             PinchPhase::Ended
         );
         assert_eq!(t.update(2, Move, 520.0, 500.0), None);
+    }
+
+    #[test]
+    fn duplicate_down_reuses_the_contact_and_lifting_uses_its_final_position() {
+        let mut t = PinchTracker::new();
+        assert_eq!(t.update(17, Down, 10., 10.), None);
+        assert_eq!(t.update(17, Down, 15., 10.), None);
+        let start = t.update(3, Down, 35., 20.).unwrap();
+        assert_eq!((start.x, start.y), (25., 15.));
+        assert_eq!(t.update(12, Up, 1., 1.), None);
+        let end = t.update(17, Cancel, 25., 30.).unwrap();
+        assert_eq!(end.phase, PinchPhase::Cancelled);
+        assert_eq!((end.x, end.y), (30., 25.));
+        assert_eq!(t.update(17, Move, 10., 10.), None);
+    }
+
+    #[test]
+    fn third_finger_keeps_its_position_for_the_next_pair() {
+        let mut t = two_down();
+        t.update(27, Down, 10., 10.);
+        t.update(27, Move, 12., 12.);
+        t.update(0, Up, 0., 0.);
+        assert_eq!(t.update(27, Move, 16., 16.), None);
+        t.update(1, Up, 0., 0.);
+        let step = t.update(0, Down, 80., 80.).unwrap();
+        assert_eq!(step.phase, PinchPhase::Started);
+        assert_eq!((step.x, step.y), (48., 48.));
     }
 
     #[test]

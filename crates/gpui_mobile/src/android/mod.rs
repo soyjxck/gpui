@@ -165,10 +165,11 @@ pub mod window;
 
 // ── public re-exports ─────────────────────────────────────────────────────────
 
+pub use android_activity::AndroidApp;
 pub use dispatcher::AndroidDispatcher;
 pub use display::AndroidDisplay;
 pub use keyboard::*;
-pub use platform::{map_system_font, AndroidPlatform, SharedPlatform};
+pub use platform::{AndroidPlatform, SharedPlatform, map_system_font};
 pub use window::{AndroidPlatformWindow, AndroidWindow, SafeAreaInsets};
 
 // ── platform entry-point (mirrors gpui_linux::current_platform) ───────────────
@@ -183,10 +184,15 @@ use std::rc::Rc;
 ///
 /// # Panics
 ///
-/// Panics if the NDK context has not been initialised (i.e. if called before
-/// `ANativeActivity_onCreate` has run).
+/// A windowed host must first register its event loop with [`jni::init_platform`]
+/// or [`host::start`]. An independent platform would never receive its events.
 pub fn current_platform(headless: bool) -> Rc<dyn gpui::Platform> {
-    Rc::new(AndroidPlatform::new(headless))
+    if headless {
+        return Rc::new(AndroidPlatform::new(true));
+    }
+    jni::shared_platform()
+        .expect("initialize the Android host before creating a windowed GPUI application")
+        .into_rc()
 }
 
 // ── helper: Android-specific surface kind ─────────────────────────────────────
