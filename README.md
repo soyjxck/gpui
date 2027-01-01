@@ -30,26 +30,28 @@ GPUI is pre-1.0 and evolves actively alongside Zed and Delta, so releases can in
 ## Start a desktop app with this fork
 
 Install the [system dependencies](https://gpui.rs/docs/installation/#system-dependencies)
-for your OS and create an application with `cargo new my-app`. To use this fork's
-`Styled::liquid_glass` and `Styled::backdrop_refraction`, add both crates from the
-same Git revision to the application's `Cargo.toml`. The crates.io packages
-follow upstream GPUI.
+for your OS. [Download the desktop starter](https://github.com/soyjxck/gpui/releases/download/v0.3.0-hibiki.1/gpui-desktop-starter.zip),
+extract it and run `cargo run --locked` in the extracted directory.
+
+For an existing app, use the same [release tag](https://github.com/soyjxck/gpui/releases/tag/v0.3.0-hibiki.1)
+for both crates in `Cargo.toml`. This selects the fork with `Styled::liquid_glass`
+and `Styled::backdrop_refraction`. The crates.io packages follow upstream GPUI.
 
 ```toml
 [dependencies]
-gpui = { git = "https://github.com/soyjxck/gpui", rev = "977cf1d0d8aba6e1c4d50d9ab79dd56b4f2f70b4", default-features = false }
-gpui_platform = { git = "https://github.com/soyjxck/gpui", rev = "977cf1d0d8aba6e1c4d50d9ab79dd56b4f2f70b4", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+gpui = { git = "https://github.com/soyjxck/gpui", tag = "v0.3.0-hibiki.1", default-features = false }
+gpui_platform = { git = "https://github.com/soyjxck/gpui", tag = "v0.3.0-hibiki.1", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
 ```
 
 This example enables macOS font discovery, Linux display backends and runtime
 Metal shader compilation. With the Apple Metal tools installed you can remove
 `runtime_shaders` to compile shaders at build time. Add `image` to the
-`gpui_platform` features if your app needs image decoding.
+`gpui_platform` features if your app needs image decoding. Native Windows
+builds use `fxc.exe` from the Windows SDK.
 
-To open a window, replace `src/main.rs` with the [quick start example](https://gpui.rs/docs/#write-main)
-and run `cargo run`. Commit your application's `Cargo.lock`. When updating
-the pin, check any third-party widgets for a dependency on another GPUI
-source and run your platform tests before shipping.
+Commit your application's `Cargo.lock`. To upgrade, change all GPUI tags
+together, including dev dependencies. Check any third-party widgets for a
+dependency on another GPUI source and run your platform tests before shipping.
 
 For mobile entry points and host setup, follow the [mobile guide](crates/gpui_mobile/README.md).
 
