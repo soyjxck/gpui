@@ -34,6 +34,12 @@ pub struct DeviceErrorState {
 }
 
 impl DeviceErrorState {
+    /// Exercise the same recovery path as a driver reset, without resetting the desktop.
+    #[cfg(all(target_os = "windows", feature = "test-support"))]
+    pub fn simulate_device_loss(&self) {
+        self.lost.store(true, Ordering::Relaxed);
+    }
+
     fn install(device: &wgpu::Device) -> Arc<Self> {
         let errors = Arc::new(Self::default());
         device.set_device_lost_callback({

@@ -529,6 +529,46 @@ impl WgpuRenderer {
         )
     }
 
+    /// Attach a Win32 surface to a hardware context. The first surface was
+    /// configured during adapter selection; later windows share the device.
+    #[cfg(target_os = "windows")]
+    pub fn from_win32_surface(
+        context: &WgpuContext,
+        surface: wgpu::Surface<'static>,
+        config: WgpuSurfaceConfig,
+        surface_configured: bool,
+        atlas: Rc<WgpuAtlas>,
+    ) -> anyhow::Result<Self> {
+        Self::new_internal(
+            None,
+            context,
+            surface,
+            config,
+            surface_configured,
+            None,
+            atlas,
+        )
+    }
+
+    /// Match DirectWrite's system settings for the native glyphs in this atlas.
+    #[cfg(target_os = "windows")]
+    pub fn set_direct_write_params(
+        &mut self,
+        gamma_ratios: [f32; 4],
+        grayscale_enhanced_contrast: f32,
+        subpixel_enhanced_contrast: f32,
+        is_bgr: bool,
+    ) {
+        self.set_subpixel_layout(is_bgr);
+        if let Some(core) = self.core_mut() {
+            core.rendering_params = RenderingParameters {
+                gamma_ratios,
+                grayscale_enhanced_contrast,
+                subpixel_enhanced_contrast,
+            };
+        }
+    }
+
     #[cfg(target_family = "wasm")]
     pub fn new_from_canvas(
         context: &WgpuContext,

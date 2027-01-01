@@ -1725,28 +1725,31 @@ impl Window {
                 .map(Window::window_bounds);
             default_bounds(active_window_bounds, display.as_deref())
         });
-        let mut platform_window = cx.platform.open_window(
-            handle,
-            WindowParams {
-                window_bounds,
-                titlebar,
-                kind,
-                is_movable,
-                app_owns_titlebar_drag,
-                is_resizable,
-                is_minimizable,
-                focus,
-                show,
-                display_id,
-                window_min_size,
-                app_id: app_id.clone(),
-                icon,
-                #[cfg(target_os = "macos")]
-                tabbing_identifier,
-                #[cfg(target_os = "macos")]
-                use_display_p3,
-            },
-        )?;
+        let params = WindowParams {
+            window_bounds,
+            titlebar,
+            kind,
+            is_movable,
+            app_owns_titlebar_drag,
+            is_resizable,
+            is_minimizable,
+            focus,
+            show,
+            display_id,
+            window_min_size,
+            app_id: app_id.clone(),
+            icon,
+            #[cfg(target_os = "macos")]
+            tabbing_identifier,
+            #[cfg(target_os = "macos")]
+            use_display_p3,
+        };
+        #[cfg(target_os = "windows")]
+        let mut platform_window =
+            cx.platform
+                .open_window_with_background(handle, params, window_background)?;
+        #[cfg(not(target_os = "windows"))]
+        let mut platform_window = cx.platform.open_window(handle, params)?;
 
         #[cfg(target_os = "macos")]
         {

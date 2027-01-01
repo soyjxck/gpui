@@ -837,10 +837,10 @@ impl WindowResources {
     pub(crate) fn open(
         self: &Rc<Self>,
         handle: AnyWindowHandle,
-        params: WindowParams,
+        params: &WindowParams,
         graphics: WindowGraphics,
     ) -> Result<Box<dyn PlatformWindow>> {
-        let this = self.create_window(handle, &params, graphics)?;
+        let this = self.create_window(handle, params, graphics)?;
         self.registry.register(&this)?;
         this.wake_vsync_if_shown();
 
@@ -1394,6 +1394,13 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn set_background_appearance(&self, next: WindowBackgroundAppearance) {
+        #[cfg(feature = "windows-wgpu")]
+        if next != WindowBackgroundAppearance::Opaque
+            && matches!(*self.state.renderer.borrow(), GraphicsRenderer::Native(_))
+        {
+            log::warn!("Reopen the window with a non-opaque background to use DirectComposition");
+            return;
+        }
         apply_background_appearance(
             self.inner.hwnd,
             self.inner.resources.windows_build_number,
@@ -1520,16 +1527,24 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
-        self.state
+        let outcome = self
+            .state
             .renderer
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
-            .log_err();
+            .log_err()
+            .unwrap_or(gpui::DrawOutcome::Deferred);
+        #[cfg(feature = "windows-wgpu")]
+        if let GraphicsRenderer::Native(window) = &mut *self.state.renderer.borrow_mut()
+            && (window.renderer.needs_redraw() || outcome == gpui::DrawOutcome::Deferred)
+        {
+            self.state.force_render_pending.set(true);
+        }
         // As with the display link on macOS, the window goes idle only after a
         // frame that neither presents nor asks for another. This keeps the
         // presentation GPUI sustains after high-rate input going.
         self.request_vsync_frame();
-        gpui::DrawOutcome::Presented
+        outcome
     }
 
     fn schedule_frame(&self) {
@@ -2324,7 +2339,7 @@ unsafe extern "system" fn window_procedure(
     result
 }
 
-fn get_module_handle() -> HMODULE {
+pub(crate) fn get_module_handle() -> HMODULE {
     unsafe {
         let mut h_module = std::mem::zeroed();
         GetModuleHandleExW(
@@ -5307,6 +5322,44 @@ mod tests {
     ) -> anyhow::Result<T> {
         let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
         inspect_window_on(platform, window_bounds, titlebar, inspect)
+    }
+
+    #[cfg(all(feature = "windows-wgpu", feature = "test-support"))]
+    #[test]
+    #[ignore = "requires a Windows desktop and GPUI_WINDOWS_RENDERER=vulkan or dx12"]
+    fn native_window_recovers_on_requested_adapter() -> anyhow::Result<()> {
+        use super::GraphicsRenderer;
+        use gpui::{DrawOutcome, Scene, WindowBounds};
+        use std::rc::Rc;
+
+        let expected = std::env::var("GPUI_WINDOWS_RENDERER")?;
+        anyhow::ensure!(matches!(expected.as_str(), "dx12" | "vulkan"));
+        let platform = Rc::new(crate::WindowsPlatform::new(false)?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |_, hwnd, _| {
+                let window = platform.window_for_test(hwnd).unwrap();
+                let mut graphics = window.state.renderer.borrow_mut();
+                let GraphicsRenderer::Native(native) = &mut *graphics else {
+                    anyhow::bail!("unexpected D3D11 fallback");
+                };
+                let specs = native.specs().unwrap();
+                anyhow::ensure!(specs.driver_name.starts_with(&format!("{expected}:")));
+                anyhow::ensure!(!specs.is_software_emulated);
+                let atlas = native.renderer.sprite_atlas().clone();
+                let scene = Scene::default();
+                native.simulate_device_loss();
+                anyhow::ensure!(native.draw(&scene)? == DrawOutcome::Deferred);
+                anyhow::ensure!(Rc::ptr_eq(&atlas, native.renderer.sprite_atlas()));
+                anyhow::ensure!(native.specs().unwrap().device_name == specs.device_name);
+                native
+                    .renderer
+                    .render_to_image(&scene, gpui::WindowBackgroundAppearance::Opaque)?;
+                Ok(())
+            },
+        )?
     }
 
     fn inspect_window_on<T: 'static>(

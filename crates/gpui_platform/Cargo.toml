@@ -20,6 +20,7 @@ test = false
 doctest = false
 
 [features]
+windows-wgpu = ["gpui_platform_windows/windows-wgpu"]
 default = ["multithreaded", "image", "keyring"]
 image = ["gpui/image"]
 # Threads in the browser: needs a nightly toolchain and a cross-origin-isolated
@@ -118,6 +119,10 @@ required-features = ["bench-support"]
 [[bench]]
 name = "tasks"
 harness = false
+required-features = ["bench-support"]
+
+[[example]]
+name = "window_frames"
 required-features = ["bench-support"]
 
 [dependencies]

@@ -303,6 +303,10 @@ impl WindowsWindowInner {
 
     fn handle_destroy_msg(&self) -> Option<isize> {
         self.destroyed.set(true);
+        #[cfg(feature = "windows-wgpu")]
+        if let super::GraphicsRenderer::Native(window) = &mut *self.state.renderer.borrow_mut() {
+            window.renderer.destroy();
+        }
         self.unregister();
         // SAFETY: WM_DESTROY runs while the HWND is still valid, including when
         // Windows destroys owned windows without going through WindowsWindow::drop.

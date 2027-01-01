@@ -480,6 +480,17 @@ pub trait Platform: 'static {
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>>;
 
+    /// Win32 chooses the swap chain and composition style before creating the HWND.
+    #[cfg(target_os = "windows")]
+    fn open_window_with_background(
+        &self,
+        handle: AnyWindowHandle,
+        options: WindowParams,
+        _background: WindowBackgroundAppearance,
+    ) -> anyhow::Result<Box<dyn PlatformWindow>> {
+        self.open_window(handle, options)
+    }
+
     /// Returns the appearance of the application's windows.
     fn window_appearance(&self) -> WindowAppearance;
 

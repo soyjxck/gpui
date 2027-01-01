@@ -74,6 +74,8 @@ pub struct WindowsPlatform {
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     power_saving_notification: RefCell<Option<HPOWERNOTIFY>>,
     disable_direct_composition: bool,
+    #[cfg(feature = "windows-wgpu")]
+    native: Option<crate::graphics::native::NativeSession>,
     has_package_identity: bool,
     app_identity: RefCell<Option<(String, String)>>,
     system_notifications: RefCell<SystemNotificationState>,
@@ -301,6 +303,8 @@ impl WindowsPlatform {
             suspend_resume_notification: RefCell::new(None),
             power_saving_notification: RefCell::new(None),
             disable_direct_composition,
+            #[cfg(feature = "windows-wgpu")]
+            native: crate::graphics::native::NativeSession::requested(),
             has_package_identity: has_package_identity(),
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(system_notifications),
@@ -754,6 +758,15 @@ impl Platform for WindowsPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
+        self.open_window_with_background(handle, options, WindowBackgroundAppearance::Opaque)
+    }
+
+    fn open_window_with_background(
+        &self,
+        handle: AnyWindowHandle,
+        options: WindowParams,
+        _background: WindowBackgroundAppearance,
+    ) -> Result<Box<dyn PlatformWindow>> {
         anyhow::ensure!(!self.inner.shutting_down.get(), "app is quitting");
         let graphics = self.inner.state.graphics.borrow().clone();
         let Some(graphics) = graphics else {
@@ -768,7 +781,20 @@ impl Platform for WindowsPlatform {
             .window_resources
             .as_ref()
             .context("windowed platform has no window resources")?;
-        resources.open(handle, options, graphics)
+        #[cfg(feature = "windows-wgpu")]
+        if let (Some(session), WindowGraphics::D3D11(_)) = (&self.native, &graphics) {
+            if _background == WindowBackgroundAppearance::Opaque {
+                match resources.open(handle, &options, WindowGraphics::Native(session.clone())) {
+                    Ok(window) => return Ok(window),
+                    Err(error) => log::warn!(
+                        "Win32 wgpu initialization failed: {error:#}; retrying with D3D11"
+                    ),
+                }
+            } else {
+                log::info!("Using D3D11 for {_background:?} composition");
+            }
+        }
+        resources.open(handle, &options, graphics)
     }
 
     fn window_appearance(&self) -> WindowAppearance {

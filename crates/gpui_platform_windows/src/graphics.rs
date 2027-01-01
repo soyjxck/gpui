@@ -4,6 +4,9 @@ use anyhow::Result;
 use gpui::{DevicePixels, GpuSpecs, PlatformAtlas, Scene, Size, WindowBackgroundAppearance};
 use windows::Win32::Foundation::HWND;
 
+#[cfg(feature = "windows-wgpu")]
+pub(crate) mod native;
+
 pub(crate) const WINDOWING_REQUIRES_D3D11: &str = "Windows windowing requires the `d3d11` feature";
 
 #[cfg(feature = "d3d11")]
@@ -35,6 +38,8 @@ impl GraphicsSession {
 #[derive(Clone)]
 pub(crate) enum WindowGraphics {
     D3D11(GraphicsSession),
+    #[cfg(feature = "windows-wgpu")]
+    Native(native::NativeSession),
     #[cfg(test)]
     Unrendered,
 }
@@ -43,6 +48,8 @@ impl WindowGraphics {
     pub(crate) fn uses_direct_composition(&self) -> bool {
         match *self {
             Self::D3D11(ref session) => session.uses_direct_composition(),
+            #[cfg(feature = "windows-wgpu")]
+            Self::Native(_) => false,
             #[cfg(test)]
             Self::Unrendered => false,
         }
@@ -59,6 +66,10 @@ impl WindowGraphics {
             }
             #[cfg(not(feature = "d3d11"))]
             Self::D3D11(ref session) => match *session {},
+            #[cfg(feature = "windows-wgpu")]
+            Self::Native(ref session) => Ok(GraphicsRenderer::Native(Box::new(
+                native::NativeWindow::new(session, _hwnd)?,
+            ))),
             #[cfg(test)]
             Self::Unrendered => Ok(GraphicsRenderer::Unrendered),
         }
@@ -68,6 +79,8 @@ impl WindowGraphics {
 pub(crate) enum GraphicsRenderer {
     #[cfg(feature = "d3d11")]
     D3D11(gpui_renderer_d3d11::D3D11Renderer),
+    #[cfg(feature = "windows-wgpu")]
+    Native(Box<native::NativeWindow>),
     #[cfg(test)]
     Unrendered,
 }
@@ -77,6 +90,8 @@ impl GraphicsRenderer {
     pub(crate) fn recover(&mut self, session: &GraphicsSession) -> Option<Result<()>> {
         match self {
             Self::D3D11(renderer) => Some(session.recover_renderer(renderer)),
+            #[cfg(feature = "windows-wgpu")]
+            Self::Native(_) => None,
             #[cfg(test)]
             Self::Unrendered => None,
         }
@@ -86,6 +101,8 @@ impl GraphicsRenderer {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref mut renderer) => renderer.mark_drawable(),
+            #[cfg(feature = "windows-wgpu")]
+            Self::Native(_) => {}
             #[cfg(test)]
             Self::Unrendered => {}
         }
@@ -95,6 +112,8 @@ impl GraphicsRenderer {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref mut renderer) => renderer.resize(_size),
+            #[cfg(feature = "windows-wgpu")]
+            Self::Native(ref mut window) => window.resize(_size),
             #[cfg(test)]
             Self::Unrendered => {}
         }
@@ -104,12 +123,16 @@ impl GraphicsRenderer {
         &mut self,
         _scene: &Scene,
         _background: WindowBackgroundAppearance,
-    ) -> Result<()> {
+    ) -> Result<gpui::DrawOutcome> {
         match *self {
             #[cfg(feature = "d3d11")]
-            Self::D3D11(ref mut renderer) => renderer.draw(_scene, _background),
+            Self::D3D11(ref mut renderer) => renderer
+                .draw(_scene, _background)
+                .map(|_| gpui::DrawOutcome::Presented),
+            #[cfg(feature = "windows-wgpu")]
+            Self::Native(ref mut window) => window.draw(_scene),
             #[cfg(test)]
-            Self::Unrendered => Ok(()),
+            Self::Unrendered => Ok(gpui::DrawOutcome::Presented),
         }
     }
 
@@ -122,6 +145,8 @@ impl GraphicsRenderer {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref mut renderer) => renderer.render_to_image(_scene, _background),
+            #[cfg(feature = "windows-wgpu")]
+            Self::Native(ref mut window) => window.renderer.render_to_image(_scene, _background),
             #[cfg(test)]
             Self::Unrendered => anyhow::bail!("Cannot capture an unrendered test window"),
         }
@@ -131,6 +156,8 @@ impl GraphicsRenderer {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref renderer) => renderer.sprite_atlas(),
+            #[cfg(feature = "windows-wgpu")]
+            Self::Native(ref window) => window.renderer.sprite_atlas().clone(),
             #[cfg(test)]
             Self::Unrendered => Rc::new(gpui::HeadlessAtlas::default()),
         }
@@ -139,7 +166,14 @@ impl GraphicsRenderer {
     pub(crate) fn gpu_specs(&self) -> Option<GpuSpecs> {
         match *self {
             #[cfg(feature = "d3d11")]
-            Self::D3D11(ref renderer) => gpui_util::ResultExt::log_err(renderer.gpu_specs()),
+            Self::D3D11(ref renderer) => {
+                gpui_util::ResultExt::log_err(renderer.gpu_specs()).map(|mut specs| {
+                    specs.driver_name.insert_str(0, "d3d11: ");
+                    specs
+                })
+            }
+            #[cfg(feature = "windows-wgpu")]
+            Self::Native(ref window) => window.specs(),
             #[cfg(test)]
             Self::Unrendered => None,
         }
