@@ -1,8 +1,16 @@
 # Windows window renderers
 
-Use `gpui_platform::application()` as usual. Enable `windows-wgpu` on your
-`gpui_platform` dependency from this fork. Keep `gpui` and `gpui_platform`
-on the same revision. Set the process environment before creating the application:
+Use `gpui_platform::application()` as usual. Keep `gpui` and `gpui_platform` on
+the same revision of this fork. For example, with GPUI checked out next to
+your application, enable the feature on the platform dependency.
+
+```toml
+[dependencies]
+gpui = { path = "../gpui/crates/gpui" }
+gpui_platform = { path = "../gpui/crates/gpui_platform", features = ["windows-wgpu"] }
+```
+
+Set the process environment before creating the application.
 
 ```powershell
 $env:GPUI_WINDOWS_RENDERER = 'vulkan' # or 'dx12' or 'd3d11'
@@ -11,9 +19,11 @@ cargo run --release
 
 Without the feature, or with an unset or unknown value, GPUI uses D3D11.
 Selection is a preference. The hardware paths use a single wgpu backend,
-DirectWrite settings and dual-source blending. A failed window initialization
-retries with D3D11 on a fresh HWND. Check your `log` output for the reason.
-Inspect each window, including secondary windows:
+DirectWrite settings and dual-source blending. The first opaque window creates
+the device. Later opaque windows share it. If creating the native renderer
+fails, GPUI retries with D3D11 on a fresh HWND. Check your `log` output for
+the reason. Other window creation errors propagate to the caller. Inspect
+each window, including secondary windows.
 
 ```rust
 if let Some(gpu) = window.gpu_specs() {
@@ -31,7 +41,11 @@ opaque windows. For desktop transparency, blur or Mica, set `window_background`
 when opening the window. GPUI keeps those windows on the D3D11 composition
 path. Switching an existing wgpu HWND to non-opaque at runtime logs a warning
 and leaves it opaque. Reopen it or use D3D11 for applications that switch.
-Headless rendering remains on the existing path.
+Headless rendering remains on the existing path. Once a native window is
+open, a lost device is retried on the selected API. The vsync worker checks
+idle windows too. Recovery preserves the atlas object and forces the scene
+to be repainted. If the driver stays unavailable, the window cannot present
+until recovery succeeds. Restart with `d3d11` to change APIs.
 
 ## Reproduce the measurements
 
@@ -47,10 +61,13 @@ python script/windows-frames.py --frames 60 --transparent --verify vulkan dx12
 python script/windows-frames.py --repeat 3 --gpu d3d11 vulkan dx12
 ```
 
-The feature check should print nothing. Verification uses `PrintWindow` on
-the visible probe HWND to check row colors, text and a filtered glass region.
-It minimizes, restores and resizes the window. Run this separately from timing.
-The transparent check expects D3D11. Each process has a 90-second watchdog.
+The feature check should print nothing. Keep the probe visible and in focus.
+Verification uses `PrintWindow` to check row colors and text before and
+after minimize, restore and resize. It checks that a stripe changing from red
+to green appears in the glass rim outside the stripe's actual bounds. The
+transparent check requires D3D11 and samples the desktop through an unpainted
+margin over two backing colors. Leave that area unobstructed. Run these checks
+separately from timing. Each process has a 90-second watchdog.
 Use `--baseline` only for a pre-selection D3D11 executable built with the same
 example and `bench-support`. Pass its path with `--exe`.
 
@@ -61,19 +78,35 @@ in microseconds. These include compositor pacing and scheduling. They cannot
 identify individual dropped presents. Startup runs from process launch until
 the parent reads the first render's adapter line. `GetProcessTimes` counts
 all threads through the start of idle, then two seconds of idle plus shutdown.
+`idle_cpu_ms` samples one second starting 250 ms into this period. Windows can
+round small CPU deltas to zero. The default inactive window limit is 30 fps,
+so record any focus changes.
 `--gpu` reads Windows GPU Engine running times for this PID during idle.
 Divide the raw 100 ns ticks by 10,000 for milliseconds. Engine times may
-overlap. Use a presentation trace for scanout timing.
+overlap. For independent display timing, start PresentMon before the probe
+in another PowerShell session. Use a unique session name and match CSV rows
+to the probe's printed PID. This example covers one 300-frame-per-phase run.
 
-Run the hardware recovery test independently of benchmarks:
+```powershell
+PresentMon.exe --session_name gpui-window --process_name window_frames.exe --no_track_input --no_console_stats --timed 45 --terminate_after_timed --output_file target/presents.csv
+```
+
+Read `MsBetweenDisplayChange` for display intervals, `MsUntilDisplayed` for
+present-to-display latency and `MsGPUBusy` for GPU busy time. Attribute the
+backend from GPUI's adapter line. The driver may also use DXGI to present
+Vulkan frames. See [Albedo measurements](ALBEDO.md) for the comparison.
+
+Run the hardware recovery tests independently of benchmarks.
 
 ```powershell
 foreach ($api in 'vulkan','dx12') {
     $env:GPUI_WINDOWS_RENDERER = $api
     cargo test -p gpui_platform_windows --features windows-wgpu,test-support --lib native_window_ -- --ignored --test-threads=1
+    if ($LASTEXITCODE) { throw "Failed on $api" }
 }
 ```
 
 These tests inject a surface initialization failure to verify D3D11 fallback
-and a device-lost flag to rebuild the surface and device, check atlas identity,
-then read back a scene. They do not reset the display driver.
+and a device-lost flag to rebuild the surface and device. They check atlas
+identity, read back a scene and wake an idle window in a mixed renderer
+session. They do not reset the display driver.
