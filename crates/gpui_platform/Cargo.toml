@@ -29,6 +29,16 @@ wayland = ["gpui_platform_linux/wayland"]
 x11 = ["gpui_platform_linux/x11"]
 
 [[bench]]
+name = "backdrops"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
+name = "scene_batches"
+harness = false
+required-features = ["bench-support"]
+
+[[bench]]
 name = "atlas_upload"
 harness = false
 required-features = ["bench-support"]
