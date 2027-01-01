@@ -447,7 +447,9 @@ pub struct WrappedLine {
     pub(crate) layout: Arc<WrappedLineLayout>,
     /// The text that was shaped for this line.
     pub text: SharedString,
-    pub(crate) decoration_runs: Vec<DecorationRun>,
+    // Plain labels use one decoration run. Keep it inline even when the
+    // wrapped line is cloned for a retained TextLayout.
+    pub(crate) decoration_runs: SmallVec<[DecorationRun; 1]>,
 }
 
 impl WrappedLine {
@@ -1271,7 +1273,7 @@ mod tests {
                         wrap_width: Some(px(16.)),
                     }),
                     text: line.text,
-                    decoration_runs: line.decoration_runs.into_vec(),
+                    decoration_runs: line.decoration_runs.into_iter().collect(),
                 };
                 window.next_frame.scene.clear();
                 wrapped

@@ -833,7 +833,13 @@ impl WindowTextSystem {
         wrap_width: Option<Pixels>,
         line_clamp: Option<usize>,
     ) -> Result<SmallVec<[WrappedLine; 1]>> {
-        let mut runs = runs.iter().filter(|run| run.len > 0).cloned().peekable();
+        // Carry the remaining byte count across newlines without cloning
+        // the run's font family, features or fallback list.
+        let mut runs = runs
+            .iter()
+            .filter(|run| run.len > 0)
+            .map(|run| (run, run.len))
+            .peekable();
         let mut font_runs = self.font_runs_buffer.take();
 
         let mut lines = SmallVec::new();
@@ -843,15 +849,15 @@ impl WindowTextSystem {
         let mut process_line = |line_text: SharedString, line_start, line_end| {
             font_runs.clear();
 
-            let mut decoration_runs = <Vec<DecorationRun>>::new();
+            let mut decoration_runs = SmallVec::<[DecorationRun; 1]>::new();
             let mut run_start = line_start;
             while run_start < line_end {
-                let Some(run) = runs.peek_mut() else {
+                let Some((run, remaining)) = runs.peek_mut() else {
                     log::warn!("`TextRun`s do not cover the entire to be shaped text");
                     break;
                 };
 
-                let run_len_within_line = cmp::min(line_end - run_start, run.len);
+                let run_len_within_line = cmp::min(line_end - run_start, *remaining);
 
                 let decoration_changed = if let Some(last_run) = decoration_runs.last_mut()
                     && last_run.color == run.color
@@ -886,8 +892,8 @@ impl WindowTextSystem {
                 }
 
                 // Preserve the remainder of the run for the next line
-                run.len -= run_len_within_line;
-                if run.len == 0 {
+                *remaining -= run_len_within_line;
+                if *remaining == 0 {
                     runs.next();
                 }
                 run_start += run_len_within_line;
@@ -909,9 +915,9 @@ impl WindowTextSystem {
             });
 
             // Skip `\n` character.
-            if let Some(run) = runs.peek_mut() {
-                run.len -= 1;
-                if run.len == 0 {
+            if let Some((_, remaining)) = runs.peek_mut() {
+                *remaining -= 1;
+                if *remaining == 0 {
                     runs.next();
                 }
             }

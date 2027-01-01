@@ -51,6 +51,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Changed
 
+- gpui: Reduce allocations when measuring and painting plain text, especially in scrolling lists.
+- gpui_renderer_wgpu: Reuse instance bind groups across frames and skip redundant writes of unchanged viewport and gamma uniforms.
 - gpui: Record layer boundaries during painting to reduce CPU work when replaying scenes with glass panels and native views.
 - gpui_platform_ios: Pause the scene display link while idle and resume on redraw or foreground entry.
 - gpui-mobile: Reduce per-event work when tracking touches during scrolling and pinch gestures.

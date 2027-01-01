@@ -602,7 +602,9 @@ struct TextLayoutInner {
 /// painting.
 pub(crate) struct TextMeasure {
     text: SharedString,
-    runs: Vec<TextRun>,
+    // Plain text inherits a single run from text_style. Only explicitly
+    // styled elements need to store runs between measurements.
+    runs: Option<Vec<TextRun>>,
     text_style: TextStyle,
     font_size: Pixels,
     line_height: Pixels,
@@ -707,6 +709,14 @@ impl TextMeasure {
             return size;
         }
 
+        // Materialize the implicit run on the stack only on a cache miss.
+        let default_run;
+        let runs = if let Some(runs) = runs {
+            runs.as_slice()
+        } else {
+            default_run = text_style.to_run(text.len());
+            std::slice::from_ref(&default_run)
+        };
         let (text, runs) = if let Some(truncate_width) = truncate_width {
             // Taking a wrapper from the pool locks it twice and moves its
             // character width cache around, so only do it when truncating.
@@ -719,12 +729,12 @@ impl TextMeasure {
                     wrap_width,
                     max_lines,
                     &truncation_affix,
-                    &runs,
+                    runs,
                     truncate_from,
                 )
             } else if let Some(unclipped) = window
                 .text_system()
-                .shape_text(text.clone(), font_size, &runs, None, None)
+                .shape_text(text.clone(), font_size, runs, None, None)
                 .log_err()
                 && unclipped
                     .iter()
@@ -736,18 +746,18 @@ impl TextMeasure {
                 // whenever the honestly-shaped text fits; the shaping result
                 // comes from the line layout cache when the same text was
                 // already measured untruncated this frame.
-                (text.clone(), Cow::Borrowed(runs.as_slice()))
+                (text.clone(), Cow::Borrowed(runs))
             } else {
                 line_wrapper.truncate_line(
                     text.clone(),
                     truncate_width,
                     &truncation_affix,
-                    &runs,
+                    runs,
                     truncate_from,
                 )
             }
         } else {
-            (text.clone(), Cow::Borrowed(runs.as_slice()))
+            (text.clone(), Cow::Borrowed(runs))
         };
         let len = text.len();
 
@@ -838,11 +848,6 @@ impl TextLayout {
                 .to_pixels(font_size.into(), window.rem_size()),
         );
 
-        let runs = if let Some(runs) = runs {
-            runs
-        } else {
-            vec![text_style.to_run(text.len())]
-        };
         TextMeasure {
             text,
             runs,
@@ -898,13 +903,13 @@ impl TextLayout {
 
         let line_height = element_state.line_height;
         let mut line_origin = bounds.origin;
-        let text_style = window.text_style();
+        let text_align = window.text_alignment();
         for line in &element_state.lines {
             if matches!(pass, TextPaintPass::All | TextPaintPass::Background) {
                 line.paint_background(
                     line_origin,
                     line_height,
-                    text_style.text_align,
+                    text_align,
                     Some(bounds),
                     window,
                     cx,
@@ -915,7 +920,7 @@ impl TextLayout {
                 line.paint(
                     line_origin,
                     line_height,
-                    text_style.text_align,
+                    text_align,
                     Some(bounds),
                     window,
                     cx,
@@ -1376,6 +1381,101 @@ impl Element for InteractiveText {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[crate::test]
+    fn plain_labels_inherit_style_without_storing_explicit_runs(cx: &mut crate::TestAppContext) {
+        use crate::{AvailableSpace, TextAlign, TextStyleRefinement, px, rgb};
+
+        cx.add_empty_window().update(|window, cx| {
+            let text: SharedString = "Artist 042".into();
+            let space = Size {
+                width: AvailableSpace::Definite(px(300.)),
+                height: AvailableSpace::MaxContent,
+            };
+            assert_eq!(window.text_alignment(), window.text_style().text_align);
+            window.text_style_stack.push(TextStyleRefinement {
+                text_align: Some(TextAlign::Center),
+                ..Default::default()
+            });
+            let red = rgb(0xee2233).into();
+            window.text_style_stack.push(TextStyleRefinement {
+                color: Some(red),
+                ..Default::default()
+            });
+            assert_eq!(window.text_alignment(), TextAlign::Center);
+            let layout = TextLayout::default();
+            let mut label = layout.measurement(text.clone(), None, window);
+            assert!(label.runs.is_none());
+            let size = label.measure(Size::default(), space, true, window, cx);
+            let explicit = TextLayout::default().measurement(
+                text.clone(),
+                Some(vec![window.text_style().to_run(text.len())]),
+                window,
+            );
+            assert_eq!(
+                size,
+                explicit.measure(Size::default(), space, true, window, cx)
+            );
+            let next_layout = TextLayout::default();
+            let mut next = next_layout.measurement(text.clone(), None, window);
+            assert!(next.reuse_measurement(&mut label));
+            {
+                let retained = next_layout.0.borrow();
+                let runs = &retained.as_ref().unwrap().lines[0].decoration_runs;
+                assert_eq!(runs.len(), 1);
+                assert!(!runs.spilled());
+                assert_eq!(runs[0].color, red);
+                assert_eq!(runs[0].len as usize, text.len());
+            }
+            window.text_style_stack.pop();
+            let mut changed = TextLayout::default().measurement(text, None, window);
+            assert!(!changed.reuse_measurement(&mut next));
+            window.text_style_stack.push(TextStyleRefinement {
+                text_align: Some(TextAlign::Right),
+                ..Default::default()
+            });
+            assert_eq!(window.text_alignment(), TextAlign::Right);
+            window.text_style_stack.pop();
+            window.text_style_stack.pop();
+        });
+    }
+
+    #[crate::test]
+    fn styled_runs_cross_blank_lines_and_utf8_boundaries(cx: &mut crate::TestAppContext) {
+        cx.add_empty_window().update(|window, _| {
+            let normal = window.text_style();
+            let mut accent = normal.clone();
+            accent.color = crate::rgb(0x994433).into();
+            let runs = [
+                normal.to_run(0),
+                normal.to_run("a\n\nß".len()),
+                accent.to_run("b\n".len()),
+                normal.to_run("中".len()),
+            ];
+            let lines = window
+                .text_system()
+                .shape_text("a\n\nßb\n中".into(), crate::px(16.), &runs, None, None)
+                .unwrap();
+            let styles = lines
+                .iter()
+                .map(|line| {
+                    line.decoration_runs
+                        .iter()
+                        .map(|r| (r.len, r.color))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                styles,
+                [
+                    vec![(1, normal.color)],
+                    vec![],
+                    vec![(2, normal.color), (1, accent.color)],
+                    vec![(3, normal.color)],
+                ]
+            );
+        });
+    }
 
     #[crate::test]
     fn text_measurement_depends_only_on_its_inputs(cx: &mut crate::TestAppContext) {

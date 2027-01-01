@@ -3130,6 +3130,17 @@ impl Window {
         style
     }
 
+    /// During paint the line has already been shaped and styled. Only
+    /// alignment depends on the current stack, with the innermost override
+    /// taking precedence just as it does in `text_style`.
+    pub(crate) fn text_alignment(&self) -> crate::TextAlign {
+        self.text_style_stack
+            .iter()
+            .rev()
+            .find_map(|style| style.text_align)
+            .unwrap_or_default()
+    }
+
     /// Check if the platform window is maximized.
     ///
     /// On some platforms (namely Windows) this is different than the bounds being the size of the display
