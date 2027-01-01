@@ -30,17 +30,17 @@ GPUI is pre-1.0 and evolves actively alongside Zed and Delta, so releases can in
 ## Start a desktop app with this fork
 
 Install the [system dependencies](https://gpui.rs/docs/installation/#system-dependencies)
-for your OS. [Download the desktop starter](https://github.com/soyjxck/gpui/releases/download/v0.3.0-hibiki.1/gpui-desktop-starter.zip),
+for your OS. [Download the desktop starter](https://github.com/soyjxck/gpui/releases/download/v0.3.0-hibiki.2/gpui-desktop-starter.zip),
 extract it and run `cargo run --locked` in the extracted directory.
 
-For an existing app, use the same [release tag](https://github.com/soyjxck/gpui/releases/tag/v0.3.0-hibiki.1)
+For an existing app, use the same [release tag](https://github.com/soyjxck/gpui/releases/tag/v0.3.0-hibiki.2)
 for both crates in `Cargo.toml`. This selects the fork with `Styled::liquid_glass`
 and `Styled::backdrop_refraction`. The crates.io packages follow upstream GPUI.
 
 ```toml
 [dependencies]
-gpui = { git = "https://github.com/soyjxck/gpui", tag = "v0.3.0-hibiki.1", default-features = false }
-gpui_platform = { git = "https://github.com/soyjxck/gpui", tag = "v0.3.0-hibiki.1", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+gpui = { git = "https://github.com/soyjxck/gpui", tag = "v0.3.0-hibiki.2", default-features = false }
+gpui_platform = { git = "https://github.com/soyjxck/gpui", tag = "v0.3.0-hibiki.2", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
 ```
 
 This example enables macOS font discovery, Linux display backends and runtime
@@ -48,6 +48,13 @@ Metal shader compilation. With the Apple Metal tools installed you can remove
 `runtime_shaders` to compile shaders at build time. Add `image` to the
 `gpui_platform` features if your app needs image decoding. Native Windows
 builds use `fxc.exe` from the Windows SDK.
+
+Windows uses Direct3D 11 by default. To try Vulkan or Direct3D 12 on opaque
+windows, add `windows-wgpu` to the `gpui_platform` features and set
+`GPUI_WINDOWS_RENDERER` to `vulkan` or `dx12` before launch. The starter
+exposes the same feature through `cargo run --locked --features windows-wgpu`.
+See [Windows renderers](crates/gpui_platform_windows/RENDERERS.md) for
+adapter inspection, composition fallback and performance measurements.
 
 Commit your application's `Cargo.lock`. To upgrade, change all GPUI tags
 together, including dev dependencies. Check any third-party widgets for a
