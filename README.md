@@ -27,19 +27,31 @@ GPUI is pre-1.0 and evolves actively alongside Zed and Delta, so releases can in
 * **Declarative views, explicit state:** Views build element trees from state like React, without a Virtual DOM or hooks: update a plain Rust struct, call `cx.notify()`, and GPUI draws the next frame.
 * **Proven in production:** Powers [Zed](https://zed.dev) and [Delta](https://delta.dev) every millisecond across desktop and the web.
 
-## Start a desktop app
+## Start a desktop app with this fork
 
-Install the [system dependencies](https://gpui.rs/docs/installation/#system-dependencies) for your OS, then run:
+Install the [system dependencies](https://gpui.rs/docs/installation/#system-dependencies)
+for your OS and create an application with `cargo new my-app`. To use this fork's
+`Styled::liquid_glass` and `Styled::backdrop_refraction`, add both crates from the
+same Git revision to the application's `Cargo.toml`. The crates.io packages
+follow upstream GPUI.
 
-```sh
-cargo new my-app
-cd my-app
-cargo add gpui gpui_platform --features gpui_platform/font-kit,gpui_platform/wayland,gpui_platform/x11
+```toml
+[dependencies]
+gpui = { git = "https://github.com/soyjxck/gpui", rev = "977cf1d0d8aba6e1c4d50d9ab79dd56b4f2f70b4", default-features = false }
+gpui_platform = { git = "https://github.com/soyjxck/gpui", rev = "977cf1d0d8aba6e1c4d50d9ab79dd56b4f2f70b4", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
 ```
 
-`gpui` provides the UI types. [`gpui_platform`](https://crates.io/crates/gpui_platform) connects them to your OS. Upgrade both crates together.
+This example enables macOS font discovery, Linux display backends and runtime
+Metal shader compilation. With the Apple Metal tools installed you can remove
+`runtime_shaders` to compile shaders at build time. Add `image` to the
+`gpui_platform` features if your app needs image decoding.
 
-To open a window, replace `src/main.rs` with the [quick start example](https://gpui.rs/docs/#write-main) and run `cargo run`.
+To open a window, replace `src/main.rs` with the [quick start example](https://gpui.rs/docs/#write-main)
+and run `cargo run`. Commit your application's `Cargo.lock`. When updating
+the pin, check any third-party widgets for a dependency on another GPUI
+source and run your platform tests before shipping.
+
+For mobile entry points and host setup, follow the [mobile guide](crates/gpui_mobile/README.md).
 
 ## Docs
 
