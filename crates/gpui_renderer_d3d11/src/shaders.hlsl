@@ -5,7 +5,8 @@ cbuffer GlobalParams: register(b0) {
     float subpixel_enhanced_contrast;
     uint is_bgr;
     float depth_scale;
-    uint2 global_pad;
+    uint opaque_quad_prepass;
+    uint global_pad;
 };
 
 cbuffer BatchParams: register(b1) {
@@ -518,7 +519,7 @@ struct QuadFragmentInput {
     PreparedBackground background;
 };
 
-// Opaque rectangles are drawn by the opaque pass instead of the quad pass.
+// Eligible for the early opaque pass when there are no backdrops.
 bool is_opaque_rectangle(Quad quad) {
     return quad.background.tag == 0u
         && quad.background.solid.a >= 1.0
@@ -532,7 +533,7 @@ QuadFragmentInput quad_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_
     uint quad_id = batch_start_index + instance_id;
     Quad quad = quads[quad_id];
 
-    if (is_opaque_rectangle(quad)) {
+    if (opaque_quad_prepass != 0u && is_opaque_rectangle(quad)) {
         QuadFragmentInput culled = (QuadFragmentInput)0;
         culled.position = CULLED_POSITION;
         return culled;
@@ -866,6 +867,97 @@ OpaqueQuadFragmentInput opaque_quad_vertex(uint vertex_id: SV_VertexID, uint ins
 
 float4 opaque_quad_fragment(OpaqueQuadFragmentInput input): SV_Target {
     return input.color;
+}
+
+/*
+**
+**              Refracting backdrops
+**
+*/
+
+struct Refraction {
+    float displacement;
+    float blur_radius;
+    float rim_width;
+    float dispersion;
+};
+
+struct Backdrop {
+    uint order;
+    float opacity;
+    Bounds bounds;
+    Bounds content_mask;
+    Corners corner_radii;
+    Refraction refraction;
+};
+
+StructuredBuffer<Backdrop> backdrops: register(t1);
+
+struct BackdropFragmentInput {
+    nointerpolation uint backdrop_id: TEXCOORD0;
+    float4 position: SV_Position;
+};
+
+BackdropFragmentInput backdrop_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    BackdropFragmentInput output;
+    output.backdrop_id = batch_start_index + instance_id;
+    Backdrop backdrop = backdrops[output.backdrop_id];
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    ClippedVertex vertex = clip_to_mask(unit_vertex, backdrop.bounds, backdrop.content_mask);
+    output.position = to_device_position_impl(vertex.position);
+    return output;
+}
+
+float4 sample_backdrop(float2 position) {
+    return t_sprite.SampleLevel(s_sprite, position / global_viewport_size, 0.0);
+}
+
+float4 backdrop_fragment(BackdropFragmentInput input): SV_Target {
+    Backdrop backdrop = backdrops[input.backdrop_id];
+    Refraction lens = backdrop.refraction;
+    float2 position = input.position.xy;
+    // Compute the signed distance and its outward gradient on the original panel,
+    // so the content mask never creates a new refracting edge.
+    float2 half_size = 0.5 * backdrop.bounds.size;
+    float2 local = position - backdrop.bounds.origin - half_size;
+    float radius = pick_corner_radius(local, backdrop.corner_radii);
+    float2 q = abs(local) - half_size + radius;
+    float sd = quad_sdf_impl(q, radius);
+    float coverage = saturate(0.5 - sd) * backdrop.opacity;
+    if (coverage <= 0.0) {
+        discard;
+    }
+
+    float2 outside = max(q, 0.0);
+    float2 axis = q.x > q.y ? float2(1.0, 0.0) : float2(0.0, 1.0);
+    float2 normal = sign(local) * (any(outside > 0.0) ? normalize(outside) : axis);
+    float rim = 1.0 - smoothstep(0.0, max(lens.rim_width, 0.001), -sd);
+    float2 offset = -normal * (lens.displacement * rim);
+    float2 center = position + offset;
+    float4 color = sample_backdrop(center);
+    if (lens.dispersion > 0.0 && rim > 0.0) {
+        float2 spread = offset * lens.dispersion;
+        color.r = sample_backdrop(center + spread).r;
+        color.b = sample_backdrop(center - spread).b;
+    }
+
+    // Separable [1, 2, 1] weights in a single pass, sharing the outer taps
+    // across channels. Skip the extra samples for a clear lens.
+    if (lens.blur_radius > 0.0) {
+        float2 dx = float2(lens.blur_radius, 0.0);
+        float2 dy = dx.yx;
+        float4 axial = sample_backdrop(center + dx) + sample_backdrop(center - dx)
+                     + sample_backdrop(center + dy) + sample_backdrop(center - dy);
+        float4 diagonal = sample_backdrop(center + dx + dy) + sample_backdrop(center + dx - dy)
+                        + sample_backdrop(center - dx + dy) + sample_backdrop(center - dx - dy);
+        color = 0.25 * color + 0.125 * axial + 0.0625 * diagonal;
+    }
+
+    // The snapshot already contains the destination's premultiplied alpha.
+    // Replace the covered fraction without blending the destination twice.
+    color.rgb = min(color.rgb, color.a);
+    float4 original = t_sprite.Load(int3(position, 0));
+    return lerp(original, color, coverage);
 }
 
 /*

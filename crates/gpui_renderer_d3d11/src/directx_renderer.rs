@@ -9,9 +9,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, Backdrop, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath,
+    PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene,
+    Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(feature = "test-support")]
@@ -29,7 +30,7 @@ use windows::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_SHADER_RESOURCE,
                 D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_INV_SRC1_COLOR,
                 D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BLEND_SRC_ALPHA, D3D11_BLEND_SRC1_COLOR,
-                D3D11_BLEND_ZERO, D3D11_BUFFER_DESC, D3D11_CLEAR_DEPTH,
+                D3D11_BLEND_ZERO, D3D11_BOX, D3D11_BUFFER_DESC, D3D11_CLEAR_DEPTH,
                 D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COLOR_WRITE_ENABLE_ALPHA,
                 D3D11_COMPARISON_ALWAYS, D3D11_COMPARISON_GREATER, D3D11_CPU_ACCESS_WRITE,
                 D3D11_CULL_NONE, D3D11_DEFAULT_STENCIL_READ_MASK, D3D11_DEFAULT_STENCIL_WRITE_MASK,
@@ -110,6 +111,7 @@ struct DirectXResources {
     swap_chain: IDXGISwapChain1,
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
+    backdrop_snapshot: Option<BackdropSnapshot>,
     depth_stencil_texture: ID3D11Texture2D,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
 
@@ -117,10 +119,47 @@ struct DirectXResources {
     viewport: D3D11_VIEWPORT,
 }
 
+/// A shader-readable copy of the swap chain, reused until the viewport changes.
+struct BackdropSnapshot {
+    texture: ID3D11Texture2D,
+    view: Option<ID3D11ShaderResourceView>,
+}
+
+impl BackdropSnapshot {
+    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: RENDER_TARGET_FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let mut texture = None;
+        let mut view = None;
+        // SAFETY: D3D reads the descriptor and initializes the output pointer during
+        // the call. The texture starts empty and is populated by the GPU before use.
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+        let texture = texture.context("missing backdrop texture")?;
+        // SAFETY: The texture belongs to this device and has shader-resource binding.
+        // The default view covers its sole mip level and slice.
+        unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut view))? };
+        anyhow::ensure!(view.is_some(), "missing backdrop texture view");
+        Ok(Self { texture, view })
+    }
+}
+
 struct DirectXRenderPipelines {
     shadow_pipeline: PipelineState<Shadow>,
     quad_pipeline: PipelineState<Quad>,
     opaque_quad_pipeline: OpaqueQuadPipeline,
+    backdrop_pipeline: Option<PipelineState<Backdrop>>,
     path_tile_pipeline: PipelineState<PathTile>,
     path_curves: StructuredBuffer<PathCurve>,
     path_paints: StructuredBuffer<PathPaint>,
@@ -243,7 +282,12 @@ impl D3D11Renderer {
         self.atlas.clone()
     }
 
-    fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
+    fn pre_draw(
+        &self,
+        clear_color: &[f32; 4],
+        depth_scale: f32,
+        opaque_quad_prepass: bool,
+    ) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
         let device_context = &self
             .devices
@@ -266,7 +310,8 @@ impl D3D11Renderer {
                 subpixel_enhanced_contrast,
                 is_bgr: is_bgr as u32,
                 depth_scale,
-                _pad: [0; 2],
+                opaque_quad_prepass: u32::from(opaque_quad_prepass),
+                _pad: 0,
             }],
         )?;
         unsafe {
@@ -421,12 +466,16 @@ impl D3D11Renderer {
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
+        // A backdrop must never sample a rectangle painted later in the frame.
+        // The same flag tells quad_vertex to keep opaque rectangles in paint order.
+        let opaque_quad_prepass = scene.backdrops.is_empty() && !scene.quads.is_empty();
         self.pre_draw(
             &match background_appearance {
                 WindowBackgroundAppearance::Opaque => [1.0f32; 4],
                 _ => [0.0f32; 4],
             },
             depth_scale,
+            opaque_quad_prepass,
         )?;
         self.upload_scene_buffers(scene)?;
 
@@ -436,7 +485,7 @@ impl D3D11Renderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
-        if !scene.quads.is_empty() {
+        if opaque_quad_prepass {
             let _annotation = annotation.as_ref().map(|annotation| {
                 Annotation::new(
                     annotation,
@@ -463,6 +512,7 @@ impl D3D11Renderer {
             }
 
             match batch {
+                PrimitiveBatch::Backdrops(range) => self.draw_backdrops(&scene.backdrops, range),
                 PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
                 PrimitiveBatch::Quads(range) => {
                     quad_cursor += range.len() as u32;
@@ -674,6 +724,21 @@ impl D3D11Renderer {
     fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
 
+        if !scene.backdrops.is_empty() {
+            let pipeline = match &mut self.pipelines.backdrop_pipeline {
+                Some(pipeline) => pipeline,
+                None => self.pipelines.backdrop_pipeline.insert(PipelineState::new(
+                    &devices.device,
+                    "backdrop_pipeline",
+                    ShaderModule::Backdrop,
+                    4,
+                    // The shader interpolates premultiplied colors from the snapshot.
+                    create_opaque_blend_state(&devices.device)?,
+                )?),
+            };
+            pipeline.update_buffer(&devices.device, &devices.device_context, &scene.backdrops)?;
+        }
+
         if !scene.shadows.is_empty() {
             self.pipelines.shadow_pipeline.update_buffer(
                 &devices.device,
@@ -755,6 +820,84 @@ impl D3D11Renderer {
             )?;
         }
 
+        Ok(())
+    }
+
+    fn draw_backdrops(&mut self, backdrops: &[Backdrop], range: Range<usize>) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let context = &devices.device_context;
+        let resources = self.resources.as_mut().context("resources missing")?;
+        let target = resources
+            .render_target
+            .as_ref()
+            .context("render target missing")?;
+        let pipeline = self
+            .pipelines
+            .backdrop_pipeline
+            .as_ref()
+            .context("backdrop pipeline missing")?;
+        let batch_params = self
+            .globals
+            .batch_params_buffer
+            .as_ref()
+            .context("batch params buffer missing")?;
+        let viewport = Size {
+            width: DevicePixels(self.width as i32),
+            height: DevicePixels(self.height as i32),
+        };
+
+        for index in range {
+            let Some(bounds) = backdrops[index].sample_bounds(viewport) else {
+                continue;
+            };
+            let snapshot = match &resources.backdrop_snapshot {
+                Some(snapshot) => snapshot,
+                None => resources.backdrop_snapshot.insert(BackdropSnapshot::new(
+                    &devices.device,
+                    self.width,
+                    self.height,
+                )?),
+            };
+            let region = D3D11_BOX {
+                left: bounds.left().0 as u32,
+                top: bounds.top().0 as u32,
+                front: 0,
+                right: bounds.right().0 as u32,
+                bottom: bounds.bottom().0 as u32,
+                back: 1,
+            };
+
+            // Refresh after every draw so overlapping lenses see each other. Keeping
+            // the viewport coordinates lets the sampler clamp at the window edges.
+            // SAFETY: Both textures have the same dimensions and format. sample_bounds
+            // clips the source and destination to this viewport. draw_range_with_texture
+            // unbinds the snapshot before it can be written again.
+            unsafe {
+                context.OMSetRenderTargets(None, None);
+                context.CopySubresourceRegion(
+                    &snapshot.texture,
+                    0,
+                    region.left,
+                    region.top,
+                    0,
+                    target,
+                    0,
+                    Some(&region),
+                );
+                context.OMSetRenderTargets(
+                    Some(slice::from_ref(&resources.render_target_view)),
+                    resources.depth_stencil_view.as_ref(),
+                );
+            }
+            pipeline.draw_range_with_texture(
+                context,
+                slice::from_ref(&snapshot.view),
+                batch_params,
+                slice::from_ref(&self.globals.sampler),
+                index as u32,
+                1,
+            )?;
+        }
         Ok(())
     }
 
@@ -980,6 +1123,7 @@ impl DirectXResources {
             swap_chain,
             render_target: Some(render_target),
             render_target_view,
+            backdrop_snapshot: None,
             depth_stencil_texture,
             depth_stencil_view,
             viewport,
@@ -1002,6 +1146,7 @@ impl DirectXResources {
         ) = create_resources(devices, &self.swap_chain, width, height)?;
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
+        self.backdrop_snapshot = None;
         self.depth_stencil_texture = depth_stencil_texture;
         self.depth_stencil_view = depth_stencil_view;
         self.viewport = viewport;
@@ -1068,6 +1213,7 @@ impl DirectXRenderPipelines {
             shadow_pipeline,
             quad_pipeline,
             opaque_quad_pipeline,
+            backdrop_pipeline: None,
             path_tile_pipeline,
             path_curves,
             path_paints,
@@ -1142,7 +1288,8 @@ struct GlobalParams {
     subpixel_enhanced_contrast: f32,
     is_bgr: u32,
     depth_scale: f32,
-    _pad: [u32; 2],
+    opaque_quad_prepass: u32,
+    _pad: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1774,6 +1921,7 @@ pub(crate) mod shader_resources {
     pub(crate) enum ShaderModule {
         Quad,
         OpaqueQuad,
+        Backdrop,
         Shadow,
         Underline,
         PathTile,
@@ -1800,6 +1948,8 @@ pub(crate) mod shader_resources {
             (ShaderModule::Quad, ShaderStage::Fragment) => compiled_shader!("quad_ps"),
             (ShaderModule::OpaqueQuad, ShaderStage::Vertex) => compiled_shader!("opaque_quad_vs"),
             (ShaderModule::OpaqueQuad, ShaderStage::Fragment) => compiled_shader!("opaque_quad_ps"),
+            (ShaderModule::Backdrop, ShaderStage::Vertex) => compiled_shader!("backdrop_vs"),
+            (ShaderModule::Backdrop, ShaderStage::Fragment) => compiled_shader!("backdrop_ps"),
             (ShaderModule::Shadow, ShaderStage::Vertex) => compiled_shader!("shadow_vs"),
             (ShaderModule::Shadow, ShaderStage::Fragment) => compiled_shader!("shadow_ps"),
             (ShaderModule::Underline, ShaderStage::Vertex) => compiled_shader!("underline_vs"),

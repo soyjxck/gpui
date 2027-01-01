@@ -208,6 +208,14 @@ impl WgpuContext {
         any(test, feature = "bench-support", feature = "test-support")
     ))]
     fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
+        // The windowed renderer requests Vulkan/GLES. On macOS exercise the same
+        // WGSL pipelines in headless tests through wgpu's native Metal backend.
+        #[cfg(target_os = "macos")]
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::METAL,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        #[cfg(not(target_os = "macos"))]
         let instance = Self::instance(None);
         let device_id_filter = Self::device_id_filter();
         let (adapter, device, queue, dual_source_blending, color_texture_format, target_format) =

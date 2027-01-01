@@ -56,6 +56,62 @@ bool has_rounded_corners(Corners_ScaledPixels corner_radii);
 bool has_border(Edges_ScaledPixels border_widths);
 bool is_shaped(Quad quad);
 
+vertex float4 backdrop_vertex(
+    uint vertex_id [[vertex_id]],
+    constant Backdrop &panel [[buffer(BackdropInputIndex_Backdrop)]],
+    constant Size_DevicePixels *viewport_size
+    [[buffer(GlobalInputIndex_ViewportSize)]]) {
+  float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+  ClippedVertex clipped =
+      clip_to_mask(unit_vertex, panel.bounds, panel.content_mask.bounds);
+  return to_device_position_impl(clipped.position, viewport_size);
+}
+
+fragment float4 backdrop_fragment(
+    float4 position [[position]],
+    constant Backdrop &panel [[buffer(BackdropInputIndex_Backdrop)]],
+    texture2d<float> scene [[texture(0)]]) {
+  constexpr sampler linear_clamp(coord::pixel, address::clamp_to_edge, filter::linear);
+  float2 p = position.xy;
+  float2 half_size = 0.5 * float2(panel.bounds.size.width, panel.bounds.size.height);
+  float2 local = p - float2(panel.bounds.origin.x, panel.bounds.origin.y) - half_size;
+  float radius = pick_corner_radius(local, panel.corner_radii);
+  float2 q = abs(local) - half_size + radius;
+  float sd = quad_sdf_impl(q, radius);
+  float coverage = saturate(0.5 - sd) * panel.opacity;
+
+  // The rounded rectangle's gradient points out along each flat edge
+  // and turns continuously around the arcs.
+  float2 outside = max(q, 0.0);
+  float2 axis = q.x > q.y ? float2(1, 0) : float2(0, 1);
+  float2 normal = sign(local) * (any(outside > 0.0) ? normalize(outside) : axis);
+  Refraction lens = panel.refraction;
+  float bend = 1.0 - smoothstep(0.0, lens.rim_width, -sd);
+  float2 offset = -normal * lens.displacement * bend;
+  float2 uv = p + offset;
+  float4 color = scene.sample(linear_clamp, uv);
+  if (lens.dispersion > 0.0 && bend > 0.0) {
+    float2 spread = offset * lens.dispersion;
+    color.r = scene.sample(linear_clamp, uv + spread).r;
+    color.b = scene.sample(linear_clamp, uv - spread).b;
+  }
+  if (lens.blur_radius > 0.0) {
+    float2 x = float2(lens.blur_radius, 0);
+    float2 y = x.yx;
+    color *= 0.25;
+    color += 0.125 * (scene.sample(linear_clamp, uv + x) +
+                      scene.sample(linear_clamp, uv - x) +
+                      scene.sample(linear_clamp, uv + y) +
+                      scene.sample(linear_clamp, uv - y));
+    color += 0.0625 * (scene.sample(linear_clamp, uv + x + y) +
+                       scene.sample(linear_clamp, uv + x - y) +
+                       scene.sample(linear_clamp, uv - x + y) +
+                       scene.sample(linear_clamp, uv - x - y));
+  }
+  color.rgb = min(color.rgb, color.a);
+  return mix(scene.read(uint2(p)), color, coverage);
+}
+
 struct QuadFragmentInput {
   uint quad_id [[flat]];
   float4 position [[position]];
@@ -69,7 +125,7 @@ float quad_depth(uint quad_id, float depth_scale) {
   return saturate(float(quad_id + 1u) * depth_scale);
 }
 
-// Opaque rectangles are drawn by the opaque pass instead of the quad pass.
+// When enabled, the opaque prepass handles these rectangles.
 bool is_opaque_rectangle(Quad quad) {
   return quad.background.tag == 0u && quad.background.solid.a >= 1.0 &&
          !has_rounded_corners(quad.corner_radii) &&
@@ -81,9 +137,9 @@ vertex QuadFragmentInput quad_vertex(
     constant Quad *quads [[buffer(QuadInputIndex_Quads)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]],
-    constant float *depth_scale [[buffer(GlobalInputIndex_DepthScale)]]) {
+    constant QuadParams &params [[buffer(GlobalInputIndex_QuadParams)]]) {
   Quad quad = quads[quad_id];
-  if (is_opaque_rectangle(quad)) {
+  if (params.cull_opaque && is_opaque_rectangle(quad)) {
     QuadFragmentInput culled = {};
     culled.position = CULLED_POSITION;
     return culled;
@@ -94,7 +150,7 @@ vertex QuadFragmentInput quad_vertex(
       clip_to_mask(unit_vertex, quad.bounds, quad.content_mask.bounds);
   float4 device_position =
       to_device_position_impl(clipped.position, viewport_size);
-  device_position.z = quad_depth(quad_id, *depth_scale);
+  device_position.z = quad_depth(quad_id, params.depth_scale);
   float4 border_color = hsla_to_rgba(quad.border_color);
   bool simple = !is_shaped(quad) && quad.background.tag == 0u;
   PreparedBackground background = prepare_background(quad.background);
@@ -454,7 +510,7 @@ vertex OpaqueQuadFragmentInput opaque_quad_vertex(
     constant uint *quad_count [[buffer(QuadInputIndex_QuadCount)]],
     constant Size_DevicePixels *viewport_size
     [[buffer(GlobalInputIndex_ViewportSize)]],
-    constant float *depth_scale [[buffer(GlobalInputIndex_DepthScale)]]) {
+    constant QuadParams &params [[buffer(GlobalInputIndex_QuadParams)]]) {
   uint quad_id = *quad_count - 1u - instance_id;
   Quad quad = quads[quad_id];
   if (!is_opaque_rectangle(quad)) {
@@ -466,7 +522,7 @@ vertex OpaqueQuadFragmentInput opaque_quad_vertex(
       clip_to_mask(unit_vertex, quad.bounds, quad.content_mask.bounds);
   float4 device_position =
       to_device_position_impl(clipped.position, viewport_size);
-  device_position.z = quad_depth(quad_id, *depth_scale);
+  device_position.z = quad_depth(quad_id, params.depth_scale);
   return OpaqueQuadFragmentInput{device_position,
                                  hsla_to_rgba(quad.background.solid)};
 }

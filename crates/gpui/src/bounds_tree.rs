@@ -77,6 +77,8 @@ fn heuristic_center(min: i32, max: i32) -> f32 {
 /// maximum key exactly, though its bounds may be looser.
 #[derive(Debug, Default)]
 pub(crate) struct BoundsTree {
+    /// Draw order reserved for the most recent full-scene barrier.
+    barrier_order: u32,
     /// From largest to smallest bounds.
     tiers: [PageTree; TIER_COUNT],
     /// The union of every stored bounds.
@@ -737,6 +739,7 @@ impl PageTree {
 impl BoundsTree {
     /// Clears all bounds from the tree.
     pub fn clear(&mut self) {
+        self.barrier_order = 0;
         for tier in &mut self.tiers {
             tier.clear();
         }
@@ -744,6 +747,18 @@ impl BoundsTree {
         self.max_leaf = None;
         self.insert_path.clear();
         self.search_stack.clear();
+    }
+
+    /// Reserves an order after everything inserted so far and before everything
+    /// to come. Earlier bounds can no longer constrain later insertions.
+    pub fn insert_barrier(&mut self) -> u32 {
+        let order = self
+            .max_leaf
+            .map_or(self.barrier_order, |(_, key)| key.ordering())
+            + 1;
+        self.clear();
+        self.barrier_order = order;
+        order
     }
 
     /// Inserts bounds of the given kind into the tree and returns its assigned
@@ -762,7 +777,7 @@ impl BoundsTree {
         let new_bounds = NodeBounds::from_bounds(&new_bounds);
         let max_intersecting = self.find_max_key(&new_bounds);
         let ordering = match &max_intersecting {
-            None => 1,
+            None => self.barrier_order + 1,
             Some((max_key, _)) if *max_key <= Key::new(max_key.ordering(), max_shared_kind) => {
                 max_key.ordering()
             }

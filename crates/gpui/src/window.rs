@@ -8,7 +8,7 @@ use crate::subscription::SingleSubscriberSet;
 use crate::taffy::TaffyLayoutEngine;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
-    AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Background,
+    AsyncWindowContext, AtlasKey, AtlasTextureId, AtlasTile, AvailableSpace, Backdrop, Background,
     BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
     Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
     Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId,
@@ -17,15 +17,15 @@ use crate::{
     Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
     MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
-    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    PromptButton, PromptLevel, Quad, Refraction, Render, RenderGlyphParams, RenderImage,
+    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
+    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
+    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
+    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -5479,6 +5479,30 @@ impl Window {
                 )
                 - antialias_inset,
         )
+    }
+
+    /// Refracts the scene drawn so far inside a rounded rectangle. Pass logical
+    /// pixels for the bounds, corner radii, and lengths in [`Refraction`].
+    /// The current content mask and element opacity apply to the result.
+    ///
+    /// Call during paint, before painting the panel's tint, border, and content.
+    pub fn paint_backdrop(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        refraction: Refraction,
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        let scale = self.scale_factor();
+        self.next_frame.scene.insert_primitive(Backdrop {
+            order: 0,
+            opacity: self.element_opacity(),
+            bounds: self.snap_bounds(bounds),
+            content_mask: self.snapped_content_mask(),
+            corner_radii: corner_radii.scale(scale),
+            refraction: refraction.scale(scale),
+        });
     }
 
     /// Paint one or more quads into the scene for the next frame at the current stacking context.
@@ -11307,6 +11331,34 @@ mod tests {
                 assert_eq!(snapped.top().0, (40.25 * scale).floor());
                 assert_eq!(snapped.right().0, (30.375 * scale).ceil());
                 assert_eq!(snapped.bottom().0, (40.375 * scale).ceil());
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn backdrop_scales_once_and_preserves_opacity_and_mask(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            let scale = window.scale_factor();
+            let bounds = Bounds::new(point(px(10.), px(10.)), size(px(60.), px(40.)));
+            let mask = ContentMask {
+                bounds: Bounds::new(point(px(20.25), px(15.5)), size(px(30.), px(10.))),
+            };
+            window.with_content_mask(Some(mask), |window| {
+                window.with_element_opacity(Some(0.5), |window| {
+                    let index = window.next_frame.scene.len();
+                    window.paint_backdrop(bounds, px(6.).into(), crate::Refraction::default());
+                    let mut replay = crate::Scene::default();
+                    replay.replay(index..index + 1, &window.next_frame.scene);
+                    let panel = replay.backdrops[0];
+                    assert_eq!(panel.bounds, window.snap_bounds(bounds));
+                    assert_eq!(panel.content_mask.bounds, window.cover_bounds(mask.bounds));
+                    assert_eq!(panel.corner_radii.top_left, ScaledPixels(6. * scale));
+                    assert_eq!(panel.opacity, 0.5);
+                    assert_eq!(panel.refraction.displacement, 9. * scale);
+                    assert_eq!(panel.refraction.blur_radius, 2.5 * scale);
+                    assert_eq!(panel.refraction.rim_width, 15. * scale);
+                    assert_eq!(panel.refraction.dispersion, 0.1);
+                });
             });
         });
     }

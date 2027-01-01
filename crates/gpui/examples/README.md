@@ -6,6 +6,12 @@ Examples can be run from the GPUI repository root:
 cargo run -p gpui --example hello_world
 ```
 
+To see live backdrop refraction, run `cargo run -p gpui --example refraction`
+and click the panel. The bars behind the panel keep moving when the effect
+is off. The panel's label stays sharp because it paints after the lens.
+On a Mac without the offline Metal compiler, add
+`--features gpui_platform/runtime_shaders`.
+
 ## Running in a browser
 
 A selection of these examples is also served by the standalone web gallery:

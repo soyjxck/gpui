@@ -5,9 +5,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
-    NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
-    bounds_tree::BoundsTree,
+    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, DevicePixels, Edges,
+    HitboxId, Hsla, NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size,
+    TimedTransformation, bounds_tree::BoundsTree,
 };
 use smallvec::SmallVec;
 use std::{
@@ -43,9 +43,8 @@ struct Layer {
     bounds: Bounds<ScaledPixels>,
     max_kind: PrimitiveKind,
     max_shared_kind: PrimitiveKind,
-    /// Whether a native view was painted in the layer, which then can't be
-    /// drawn as one: what was painted after the view has to cover it.
-    has_native_view: bool,
+    /// Whether something in the layer must be drawn in paint order.
+    needs_split: bool,
 }
 
 #[derive(Default)]
@@ -57,6 +56,7 @@ pub struct Scene {
     layers: VecDeque<Layer>,
     pub shadows: Vec<Shadow>,
     pub quads: Vec<Quad>,
+    pub backdrops: Vec<Backdrop>,
     pub paths: Vec<PaintedPath>,
     pub underlines: Vec<Underline>,
     pub monochrome_sprites: Vec<MonochromeSprite>,
@@ -77,6 +77,7 @@ impl Scene {
         self.paths.clear();
         self.shadows.clear();
         self.quads.clear();
+        self.backdrops.clear();
         self.underlines.clear();
         self.monochrome_sprites.clear();
         self.subpixel_sprites.clear();
@@ -139,7 +140,7 @@ impl Scene {
             bounds: Bounds::default(),
             max_kind: PrimitiveKind::Shadow,
             max_shared_kind: PrimitiveKind::NativeView,
-            has_native_view: false,
+            needs_split: false,
         });
         self.paint_operations.push(PaintOperation::StartLayer);
     }
@@ -158,8 +159,8 @@ impl Scene {
         if layer.primitives.is_empty() {
             return;
         }
-        if layer.has_native_view {
-            self.insert_layer_around_native_views(layer);
+        if layer.needs_split {
+            self.insert_split_layer(layer);
             return;
         }
         let order =
@@ -173,22 +174,20 @@ impl Scene {
         }
     }
 
-    /// Inserts a layer that a native view was painted in.
-    ///
-    /// A layer's primitives share one place in the drawing order, where they
-    /// are drawn by kind and not in the order they were painted. A native
-    /// view erases what is drawn before it, so the layer is inserted in parts:
-    /// what was painted before each view, the view, and what was painted after.
-    fn insert_layer_around_native_views(&mut self, layer: Layer) {
+    /// A layer normally draws its primitives by kind. A native view erases
+    /// what came before it and a backdrop samples it, so split the layer at
+    /// each such primitive. Nested layers still go above their parent.
+    fn insert_split_layer(&mut self, layer: Layer) {
         let mut part = Vec::new();
         for index in layer.primitives.into_iter().flatten() {
             let PaintOperation::Primitive(primitive) = &self.paint_operations[index] else {
                 continue;
             };
             let primitive = primitive.clone();
-            if primitive.kind() == PrimitiveKind::NativeView {
+            if primitive.kind().splits_layer() {
                 self.insert_layer_part(std::mem::take(&mut part));
-                self.insert_layer_part(vec![primitive]);
+                let bounds = primitive.clipped_bounds();
+                self.insert_single_primitive(primitive, bounds);
             } else {
                 part.push(primitive);
             }
@@ -222,7 +221,12 @@ impl Scene {
     }
 
     /// Returns whether the primitive was kept, rather than clipped away.
-    fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
+    fn try_insert_primitive(&mut self, mut primitive: Primitive) -> bool {
+        if let Primitive::Backdrop(backdrop) = &mut primitive
+            && !backdrop.normalize()
+        {
+            return false;
+        }
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             return false;
@@ -235,27 +239,38 @@ impl Scene {
             layer.bounds = layer.bounds.join(&clipped_bounds);
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
-            layer.has_native_view |= kind == PrimitiveKind::NativeView;
+            layer.needs_split |= kind.splits_layer();
             let index = self.paint_operations.len();
             match layer.primitives.last_mut() {
                 Some(range) if range.end == index => range.end += 1,
                 _ => layer.primitives.push(index..index + 1),
             }
         } else {
-            let order = self
-                .primitive_bounds
-                .insert(clipped_bounds, kind, kind.max_shared_kind());
-            self.push_primitive(primitive.clone(), order);
+            self.insert_single_primitive(primitive.clone(), clipped_bounds);
         }
         self.paint_operations
             .push(PaintOperation::Primitive(primitive));
         true
     }
 
+    fn insert_single_primitive(&mut self, primitive: Primitive, bounds: Bounds<ScaledPixels>) {
+        let kind = primitive.kind();
+        let order = if kind == PrimitiveKind::Backdrop {
+            // A panel reads beyond its clipped output. Batching by output
+            // overlap alone could miss earlier content or include later content.
+            self.primitive_bounds.insert_barrier()
+        } else {
+            self.primitive_bounds
+                .insert(bounds, kind, kind.max_shared_kind())
+        };
+        self.push_primitive(primitive, order);
+    }
+
     fn push_primitive(&mut self, primitive: Primitive, order: DrawOrder) {
         match primitive {
             Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..shadow }),
             Primitive::Quad(quad) => self.quads.push(Quad { order, ..quad }),
+            Primitive::Backdrop(backdrop) => self.backdrops.push(Backdrop { order, ..backdrop }),
             Primitive::Path(mut path) => {
                 path.order = order;
                 self.paths.push(path);
@@ -375,6 +390,8 @@ impl Scene {
             shadows_iter: self.shadows.iter().peekable(),
             quads_start: 0,
             quads_iter: self.quads.iter().peekable(),
+            backdrops_start: 0,
+            backdrops_iter: self.backdrops.iter().peekable(),
             paths_start: 0,
             paths_iter: self.paths.iter().peekable(),
             underlines_start: 0,
@@ -456,6 +473,7 @@ pub(crate) enum PrimitiveKind {
     Shadow,
     #[default]
     Quad,
+    Backdrop,
     Path,
     Underline,
     MonochromeSprite,
@@ -466,6 +484,10 @@ pub(crate) enum PrimitiveKind {
 }
 
 impl PrimitiveKind {
+    fn splits_layer(self) -> bool {
+        matches!(self, Self::Backdrop | Self::NativeView)
+    }
+
     /// We guarantee that overlapping primitives are drawn in paint order.
     /// But, to improve GPU draw batching, the renderer sorts primitives that
     /// share a draw order by kind, then by atlas texture, and only then in
@@ -493,6 +515,7 @@ pub(crate) enum PaintOperation {
 pub enum Primitive {
     Shadow(Shadow),
     Quad(Quad),
+    Backdrop(Backdrop),
     Path(PaintedPath),
     Underline(Underline),
     MonochromeSprite(MonochromeSprite),
@@ -508,6 +531,7 @@ impl Primitive {
         match self {
             Primitive::Shadow(_) => PrimitiveKind::Shadow,
             Primitive::Quad(_) => PrimitiveKind::Quad,
+            Primitive::Backdrop(_) => PrimitiveKind::Backdrop,
             Primitive::Path(_) => PrimitiveKind::Path,
             Primitive::Underline(_) => PrimitiveKind::Underline,
             Primitive::MonochromeSprite(_) => PrimitiveKind::MonochromeSprite,
@@ -522,6 +546,7 @@ impl Primitive {
         match self {
             Primitive::Shadow(shadow) => &shadow.bounds,
             Primitive::Quad(quad) => &quad.bounds,
+            Primitive::Backdrop(backdrop) => &backdrop.bounds,
             Primitive::Path(path) => &path.bounds,
             Primitive::Underline(underline) => &underline.bounds,
             Primitive::MonochromeSprite(sprite) => &sprite.bounds,
@@ -550,6 +575,7 @@ impl Primitive {
         match self {
             Primitive::Shadow(shadow) => &shadow.content_mask,
             Primitive::Quad(quad) => &quad.content_mask,
+            Primitive::Backdrop(backdrop) => &backdrop.content_mask,
             Primitive::Path(path) => &path.paint.content_mask,
             Primitive::Underline(underline) => &underline.content_mask,
             Primitive::MonochromeSprite(sprite) => &sprite.content_mask,
@@ -573,6 +599,8 @@ struct BatchIterator<'a> {
     shadows_iter: Peekable<slice::Iter<'a, Shadow>>,
     quads_start: usize,
     quads_iter: Peekable<slice::Iter<'a, Quad>>,
+    backdrops_start: usize,
+    backdrops_iter: Peekable<slice::Iter<'a, Backdrop>>,
     paths_start: usize,
     paths_iter: Peekable<slice::Iter<'a, PaintedPath>>,
     underlines_start: usize,
@@ -599,6 +627,10 @@ impl<'a> Iterator for BatchIterator<'a> {
                 PrimitiveKind::Shadow,
             ),
             (self.quads_iter.peek().map(|q| q.order), PrimitiveKind::Quad),
+            (
+                self.backdrops_iter.peek().map(|backdrop| backdrop.order),
+                PrimitiveKind::Backdrop,
+            ),
             (
                 self.paths_iter.peek().map(|path| path.order),
                 PrimitiveKind::Path,
@@ -668,6 +700,14 @@ impl<'a> Iterator for BatchIterator<'a> {
                 }
                 self.quads_start = quads_end;
                 Some(PrimitiveBatch::Quads(quads_start..quads_end))
+            }
+            PrimitiveKind::Backdrop => {
+                // Each backdrop samples the result of the previous one, even
+                // when there is no other geometry between them.
+                let start = self.backdrops_start;
+                self.backdrops_iter.next();
+                self.backdrops_start += 1;
+                Some(PrimitiveBatch::Backdrops(start..self.backdrops_start))
             }
             PrimitiveKind::Path => {
                 let paths_start = self.paths_start;
@@ -806,6 +846,8 @@ impl<'a> Iterator for BatchIterator<'a> {
 pub enum PrimitiveBatch {
     Shadows(Range<usize>),
     Quads(Range<usize>),
+    /// Sample the scene drawn so far for each backdrop in this range.
+    Backdrops(Range<usize>),
     Paths(Range<usize>),
     Underlines(Range<usize>),
     MonochromeSprites {
@@ -831,6 +873,7 @@ impl PrimitiveBatch {
         match self {
             Self::Shadows(range) => format!("shadows ({})", range.len()),
             Self::Quads(range) => format!("quads ({})", range.len()),
+            Self::Backdrops(range) => format!("backdrops ({})", range.len()),
             Self::Paths(range) => format!("paths ({})", range.len()),
             Self::Underlines(range) => format!("underlines ({})", range.len()),
             Self::MonochromeSprites { texture_id, range } => {
@@ -857,6 +900,128 @@ impl PrimitiveBatch {
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
         }
+    }
+}
+
+/// Optical properties of a rounded glass panel. Lengths are in logical
+/// pixels when painting and in device pixels in the finished [`Scene`].
+#[derive(Debug, Copy, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[repr(C)]
+pub struct Refraction {
+    /// Distance to bend the image at the edge of the panel.
+    pub displacement: f32,
+    /// Radius of the blur applied to the image behind the panel.
+    pub blur_radius: f32,
+    /// Width of the band inside the edge where the image bends.
+    pub rim_width: f32,
+    /// Fraction of the displacement used to separate color channels, from 0 to 1.
+    pub dispersion: f32,
+}
+
+impl Refraction {
+    pub(crate) fn scale(self, factor: f32) -> Self {
+        Self {
+            displacement: self.displacement * factor,
+            blur_radius: self.blur_radius * factor,
+            rim_width: self.rim_width * factor,
+            dispersion: self.dispersion,
+        }
+    }
+}
+
+impl Default for Refraction {
+    fn default() -> Self {
+        Self {
+            displacement: 9.,
+            blur_radius: 2.5,
+            rim_width: 15.,
+            dispersion: 0.1,
+        }
+    }
+}
+
+/// A rounded panel that refracts the scene drawn behind it.
+#[derive(Debug, Copy, Clone)]
+#[repr(C)]
+pub struct Backdrop {
+    /// Draw order assigned by the scene.
+    pub order: DrawOrder,
+    /// Inherited opacity of the panel.
+    pub opacity: f32,
+    /// Unclipped panel in device pixels.
+    pub bounds: Bounds<ScaledPixels>,
+    /// Visible area of the panel.
+    pub content_mask: ContentMask<ScaledPixels>,
+    /// Radius of each corner in device pixels.
+    pub corner_radii: Corners<ScaledPixels>,
+    /// Optical properties in device pixels.
+    pub refraction: Refraction,
+}
+
+impl Backdrop {
+    /// The region of the current frame to copy before drawing this panel.
+    /// The content mask clips the output, but the refraction may sample beyond
+    /// that mask. Round outward to include all taps at fractional coordinates.
+    pub fn sample_bounds(&self, viewport: Size<DevicePixels>) -> Option<Bounds<DevicePixels>> {
+        let viewport = Bounds::new(Point::default(), viewport.map(ScaledPixels::from));
+        let visible = self
+            .bounds
+            .intersect(&self.content_mask.bounds)
+            .intersect(&viewport);
+        if visible.is_empty() {
+            return None;
+        }
+
+        // Account for the farthest color channel, blur, and bilinear filtering.
+        let margin = self.refraction.displacement.abs() * (1. + self.refraction.dispersion)
+            + self.refraction.blur_radius
+            + 2.;
+        if !margin.is_finite() || margin < 0. {
+            return None;
+        }
+        let sample = visible.dilate(ScaledPixels(margin)).intersect(&viewport);
+        let sample = Bounds::from_corners(
+            sample.origin.map(|p| DevicePixels(p.0.floor() as i32)),
+            sample
+                .bottom_right()
+                .map(|p| DevicePixels(p.0.ceil() as i32)),
+        );
+        (!sample.is_empty()).then_some(sample)
+    }
+
+    /// Validate even panels inserted directly by a custom painter. Keep the
+    /// sampling footprint bounded and the edge profile's divisor positive.
+    fn normalize(&mut self) -> bool {
+        for bounds in [self.bounds, self.content_mask.bounds] {
+            if !bounds.left().0.is_finite()
+                || !bounds.top().0.is_finite()
+                || !bounds.right().0.is_finite()
+                || !bounds.bottom().0.is_finite()
+            {
+                return false;
+            }
+        }
+        if !self.opacity.is_finite() || self.opacity <= 0. {
+            return false;
+        }
+        self.opacity = self.opacity.min(1.);
+        self.corner_radii = self
+            .corner_radii
+            .map(|radius| ScaledPixels(radius.0.max(0.)))
+            .clamp_radii_for_quad_size(self.bounds.size);
+        let finite = |value: f32| if value.is_finite() { value } else { 0. };
+        let optics = &mut self.refraction;
+        optics.displacement = finite(optics.displacement).clamp(-256., 256.);
+        optics.blur_radius = finite(optics.blur_radius).clamp(0., 128.);
+        optics.rim_width = finite(optics.rim_width).clamp(0.5, 512.);
+        optics.dispersion = finite(optics.dispersion).clamp(0., 1.);
+        true
+    }
+}
+
+impl From<Backdrop> for Primitive {
+    fn from(backdrop: Backdrop) -> Self {
+        Primitive::Backdrop(backdrop)
     }
 }
 
@@ -1346,6 +1511,140 @@ mod tests {
     fn batch_labels(scene: &mut Scene) -> Vec<String> {
         scene.finish();
         scene.batches().map(|batch| batch.label()).collect()
+    }
+
+    fn backdrop(x: f32) -> Backdrop {
+        Backdrop {
+            order: 0,
+            bounds: square(x),
+            content_mask: ContentMask { bounds: square(x) },
+            corner_radii: Corners::default(),
+            opacity: 0.75,
+            refraction: Refraction::default(),
+        }
+    }
+
+    #[test]
+    fn backdrops_keep_nearby_content_on_the_right_side_of_each_sample() {
+        let mut scene = Scene::default();
+        // The neighboring geometry lies outside the output but inside the
+        // sampled region. The first quad is already above draw order one.
+        scene.insert_primitive(underline(0.));
+        scene.insert_primitive(quad(0.));
+        scene.insert_primitive(backdrop(11.));
+        scene.insert_primitive(backdrop(12.));
+        scene.insert_primitive(quad(23.));
+
+        assert_eq!(
+            batch_labels(&mut scene),
+            [
+                "underlines (1)",
+                "quads (1)",
+                "backdrops (1)",
+                "backdrops (1)",
+                "quads (1)"
+            ]
+        );
+        assert_eq!(scene.backdrops[0].bounds, square(11.));
+        assert_eq!(scene.backdrops[1].bounds, square(12.));
+        assert!(scene.backdrops[0].order < scene.backdrops[1].order);
+
+        scene.clear();
+        scene.insert_primitive(quad(0.));
+        assert_eq!(batch_labels(&mut scene), ["quads (1)"]);
+        assert_eq!(scene.quads[0].order, 1);
+    }
+
+    #[test]
+    fn replayed_backdrops_sample_the_new_frame_in_layer_order() {
+        let mut cached = Scene::default();
+        cached.push_layer();
+        cached.insert_primitive(underline(0.));
+        cached.push_layer();
+        cached.insert_primitive(backdrop(1.));
+        cached.pop_layer();
+        cached.insert_primitive(backdrop(0.));
+        cached.insert_primitive(quad(0.));
+        cached.pop_layer();
+        cached.finish();
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0.));
+        scene.replay(0..cached.len(), &cached);
+        assert_eq!(
+            batch_labels(&mut scene),
+            [
+                "quads (1)",
+                "underlines (1)",
+                "backdrops (1)",
+                "quads (1)",
+                "backdrops (1)"
+            ]
+        );
+        // The nested layer goes above all of its parent, including the quad.
+        assert_eq!(scene.backdrops[0].bounds, square(0.));
+        assert_eq!(scene.backdrops[1].bounds, square(1.));
+        assert_eq!(scene.backdrops[1].opacity, 0.75);
+        assert_eq!(scene.backdrops[1].refraction, Refraction::default());
+        assert_eq!(scene.backdrops[1].content_mask.bounds, square(1.));
+    }
+
+    #[test]
+    fn backdrop_copy_covers_filter_taps_outside_the_mask_but_stays_in_the_viewport() {
+        let mut panel = backdrop(20.25);
+        panel.content_mask.bounds = Bounds::from_corners(
+            point(ScaledPixels(18.), ScaledPixels(3.25)),
+            point(ScaledPixels(26.5), ScaledPixels(11.)),
+        );
+        panel.refraction = Refraction {
+            displacement: -2.,
+            dispersion: 0.25,
+            blur_radius: 1.25,
+            ..Refraction::default()
+        };
+        // The visible area starts at (20.25, 3.25) and ends at (26.5, 10).
+        // The 5.75px margin reaches past the top edge of the viewport.
+        assert_eq!(
+            panel.sample_bounds(size(DevicePixels(50), DevicePixels(50))),
+            Some(Bounds::from_corners(
+                point(DevicePixels(14), DevicePixels(0)),
+                point(DevicePixels(33), DevicePixels(16))
+            ))
+        );
+        assert_eq!(
+            panel.sample_bounds(size(DevicePixels(20), DevicePixels(50))),
+            None
+        );
+    }
+
+    #[test]
+    fn invisible_backdrops_do_not_split_batches_and_optics_stay_finite() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0.));
+        scene.insert_primitive(Backdrop {
+            opacity: 0.,
+            ..backdrop(0.)
+        });
+        scene.insert_primitive(Backdrop {
+            content_mask: ContentMask::default(),
+            ..backdrop(0.)
+        });
+        scene.insert_primitive(quad(0.));
+        scene.insert_primitive(Backdrop {
+            refraction: Refraction {
+                displacement: f32::INFINITY,
+                blur_radius: -10.,
+                rim_width: f32::NAN,
+                dispersion: 2.,
+            },
+            ..backdrop(0.)
+        });
+        assert_eq!(batch_labels(&mut scene), ["quads (2)", "backdrops (1)"]);
+        let optics = scene.backdrops[0].refraction;
+        assert_eq!(optics.displacement, 0.);
+        assert_eq!(optics.blur_radius, 0.);
+        assert!(optics.rim_width.is_finite() && optics.rim_width > 0.);
+        assert_eq!(optics.dispersion, 1.);
     }
 
     #[test]

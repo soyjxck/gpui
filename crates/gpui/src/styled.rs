@@ -1,9 +1,9 @@
 use crate::{
     AbsoluteLength, AlignContent, AlignItems, AlignSelf, BorderStyle, CursorStyle, DefiniteLength,
     Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle, FontWeight,
-    GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, SharedString,
-    StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow, TextStyleRefinement,
-    UnderlineStyle, WhiteSpace, px, relative, rems,
+    GridPlacement, GridTemplate, GridTemplateMinSize, Hsla, JustifyContent, Length, Refraction,
+    SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow,
+    TextStyleRefinement, UnderlineStyle, WhiteSpace, px, relative, rems,
 };
 pub use gpui_macros::{
     border_style_methods, box_shadow_style_methods, cursor_style_methods, margin_style_methods,
@@ -483,6 +483,18 @@ pub trait Styled: Sized {
     /// [Docs](https://tailwindcss.com/docs/aspect-ratio)
     fn aspect_square(mut self) -> Self {
         self.style().aspect_ratio = Some(1.0);
+        self
+    }
+
+    /// Refracts the live scene behind this element, following its corner radii.
+    /// Use a translucent background to tint the result. An opaque fill hides it.
+    ///
+    /// ```
+    /// # use gpui::{div, Refraction, Styled};
+    /// let glass = div().backdrop_refraction(Refraction::default());
+    /// ```
+    fn backdrop_refraction(mut self, refraction: Refraction) -> Self {
+        self.style().backdrop_refraction = Some(refraction);
         self
     }
 

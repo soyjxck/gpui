@@ -84,7 +84,7 @@ struct GlobalParams {
     depth_scale: f32,
     quad_count: u32,
     premultiplied_alpha: u32,
-    pad: u32,
+    opaque_prepass: u32,
 }
 
 struct GammaParams {
@@ -514,6 +514,101 @@ fn background_color(prepared: PreparedBackground, background: Background, bounds
     return color;
 }
 
+// --- live backdrops --- //
+
+// Keep this record in sync with gpui::Backdrop and the WebGL decoder.
+struct Backdrop {
+    order: u32,
+    opacity: f32,
+    bounds: Bounds,
+    content_mask: Bounds,
+    corner_radii: Corners,
+    displacement: f32,
+    blur_radius: f32,
+    rim_width: f32,
+    dispersion: f32,
+}
+
+// Copy the background to the presentation surface once, just before painting
+// the final panel. This also works when the surface cannot itself be sampled.
+@vertex
+fn vs_blit(@builtin(vertex_index) vertex_id: u32) -> @builtin(position) vec4<f32> {
+    let unit = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    return vec4<f32>(unit * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 1.0, 1.0);
+}
+
+@fragment
+fn fs_blit(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(t_sprite, vec2<i32>(position.xy), 0);
+}
+
+struct BackdropVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) instance_id: u32,
+}
+
+@vertex
+fn vs_backdrop(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> BackdropVarying {
+    let glass = load_backdrop(instance_id);
+    let unit = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let clipped = clip_to_mask(unit, glass.bounds, glass.content_mask);
+    var position = to_device_position_impl(clipped.position);
+    position.z = 1.0;
+    return BackdropVarying(position, instance_id);
+}
+
+fn backdrop_sample(pixel: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(t_sprite, s_sprite, pixel / globals.viewport_size, 0.0);
+}
+
+@fragment
+fn fs_backdrop(input: BackdropVarying) -> @location(0) vec4<f32> {
+    let glass = load_backdrop(input.instance_id);
+    let pixel = input.position.xy;
+    let half_size = 0.5 * glass.bounds.size;
+    let delta = pixel - glass.bounds.origin - half_size;
+    let radius = pick_corner_radius(delta, glass.corner_radii);
+    let q = abs(delta) - half_size + radius;
+    let distance = quad_sdf_impl(q, radius);
+    let coverage = saturate(0.5 - distance) * glass.opacity;
+    if (coverage <= 0.0) {
+        discard;
+    }
+
+    // Gradient of the rounded rectangle, with the nearest straight edge as
+    // the normal on the inside. The original geometry survives clipping.
+    var normal = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), q.x > q.y);
+    if (max(q.x, q.y) > 0.0) {
+        normal = normalize(max(q, vec2<f32>(0.0)));
+    }
+    let rim = 1.0 - smoothstep(0.0, max(glass.rim_width, 0.001), -distance);
+    let offset = -normal * sign(delta) * (glass.displacement * rim);
+    let center = pixel + offset;
+    var color = backdrop_sample(center);
+    if (glass.dispersion > 0.0 && rim > 0.0) {
+        let spread = offset * glass.dispersion;
+        color.r = backdrop_sample(center + spread).r;
+        color.b = backdrop_sample(center - spread).b;
+    }
+
+    if (glass.blur_radius > 0.0) {
+        let x = vec2<f32>(glass.blur_radius, 0.0);
+        let y = x.yx;
+        let axial = backdrop_sample(center + x) + backdrop_sample(center - x)
+            + backdrop_sample(center + y) + backdrop_sample(center - y);
+        let diagonal = backdrop_sample(center + x + y) + backdrop_sample(center - x - y)
+            + backdrop_sample(center + x - y) + backdrop_sample(center - x + y);
+        color = 0.25 * color + 0.125 * axial + 0.0625 * diagonal;
+    }
+
+    // The target already stores composited pixels. Replacing a mix of these
+    // values avoids applying source-over alpha a second time.
+    // Dispersion can fetch red or blue from a more opaque pixel.
+    color = vec4<f32>(min(color.rgb, vec3<f32>(color.a)), color.a);
+    let original = textureLoad(t_sprite, vec2<i32>(pixel), 0);
+    return mix(original, color, coverage);
+}
+
 // --- quads --- //
 
 struct Quad {
@@ -574,7 +669,7 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     let quad = load_quad(instance_id);
 
     var out = QuadVarying();
-    if (is_opaque_rectangle(quad)) {
+    if (globals.opaque_prepass != 0u && is_opaque_rectangle(quad)) {
         out.position = CULLED_POSITION;
         return out;
     }

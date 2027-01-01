@@ -39,8 +39,11 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Breaking changes
 
 - gpui_platform: Rename the platform backend and renderer crates: `gpui_macos`, `gpui_windows`, `gpui_linux`, `gpui_ios`, `gpui_web` and `gpui_apple` are now `gpui_platform_macos`, `gpui_platform_windows`, `gpui_platform_linux`, `gpui_platform_ios`, `gpui_platform_web` and `gpui_platform_apple`; `gpui_wgpu` and `gpui_d3d11` are now `gpui_renderer_wgpu` and `gpui_renderer_d3d11`; and `scheduler` is now `gpui_scheduler`. Update dependencies and `use` paths that name these crates directly. ([#284](https://github.com/zed-industries/gpui/pull/284))
+- gpui: Update exhaustive matches for `Primitive::Backdrop` and `PrimitiveBatch::Backdrops`. Custom renderers must sample the scene drawn so far for each panel. In full `Style` and `StyleRefinement` literals, set `backdrop_refraction` to `None` to keep the existing appearance.
 
 ### Added
+
+- gpui: Refract the live scene behind rounded panels with `Styled::backdrop_refraction` or `Window::paint_backdrop`.
 
 ### Changed
 
